@@ -1286,6 +1286,38 @@ final class LicenseSeatSDKTests: LicenseSeatTestCase {
         XCTAssertEqual(sdk.currentLicense()?.licenseKey, "PRESERVED-LICENSE")
     }
 
+    func testServerNotFoundForAGoneActivationCompletesDeactivation() async throws {
+        guard let sdk else { return XCTFail("SDK was not initialized") }
+        await sdk.waitForInitialization()
+        XCTAssertTrue(sdk.cache.setLicense(License(
+            licenseKey: "GONE-LICENSE",
+            deviceId: "test-device",
+            activationId: "act-12345-uuid",
+            activatedAt: Date(),
+            lastValidated: Date()
+        )))
+        // What the server sends when this device's activation was already
+        // removed (for example from the dashboard). It never sends
+        // `activation_not_found`.
+        MockURLProtocol.requestHandler = { request in
+            let payload = [
+                "error": ["code": "not_found", "message": "Activation not found."]
+            ]
+            return (
+                HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: 404,
+                    httpVersion: nil,
+                    headerFields: nil
+                )!,
+                try JSONSerialization.data(withJSONObject: payload)
+            )
+        }
+
+        try await sdk.deactivate()
+        XCTAssertNil(sdk.currentLicense())
+    }
+
     func testGenericNotFoundDoesNotMasqueradeAsSuccessfulDeactivation() async throws {
         guard let sdk else { return XCTFail("SDK was not initialized") }
         await sdk.waitForInitialization()
