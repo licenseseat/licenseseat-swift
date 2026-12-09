@@ -184,6 +184,12 @@ private extension LicenseSeat {
         let code = apiError.code?.lowercased()
         switch apiError.status {
         case 404:
+            // The server answers an activation that is already gone with the
+            // generic `not_found` and the message "Activation not found.".
+            // Only that pair counts: any other `not_found` must not clear state.
+            if code == "not_found" {
+                return apiError.message == "Activation not found."
+            }
             return code.map {
                 ["license_not_found", "activation_not_found", "already_deactivated"]
                     .contains($0)

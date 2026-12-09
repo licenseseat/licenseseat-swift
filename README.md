@@ -933,8 +933,10 @@ All errors use a nested format:
 
 Common error codes:
 - `license_not_found` — License key doesn't exist
-- `license_expired` — License has expired
-- `license_suspended` — License has been suspended
+- `expired` — License has expired
+- `revoked` — License has been revoked
+- `suspended` — License has been suspended
+- `not_active` — License is not active (for example pending or canceled)
 - `seat_limit_exceeded` — No available seats
 - `device_not_activated` — Fingerprint does not have an active seat
 - `product_mismatch` — License not valid for this product

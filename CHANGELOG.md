@@ -5,6 +5,18 @@ All notable changes to LicenseSeat will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- `deactivate()` completes when the server answers that this device's activation is
+  already gone. The server sends `404` with code `not_found` and the message
+  "Activation not found."; the SDK only recognised `activation_not_found`, which the
+  server never sends, so `deactivate()` threw and kept the stale local activation. Any
+  other `not_found` is still an error.
+- README: the common error codes are the ones the server sends (`expired`, `revoked`,
+  `suspended`, `not_active`), not `license_expired` / `license_suspended`.
+
 ## [0.6.0] - 2026-11-06
 
 ### Changed
