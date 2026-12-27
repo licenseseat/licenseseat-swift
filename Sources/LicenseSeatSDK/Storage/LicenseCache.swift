@@ -68,6 +68,10 @@ final class LicenseCache {
     /// unlocks mid-operation). Always empty in production.
     var simulatedReadFailureCounts: [String: Int] = [:]
 
+    /// Pass through the first N reads before injecting a lock. This lets
+    /// tests distinguish locking during an operation from starting locked.
+    var simulatedReadFailureDelays: [String: Int] = [:]
+
     /// Keys whose most recent protected read failed for a reason other than
     /// "not found" (for example `errSecInteractionNotAllowed` while the
     /// Keychain is locked, or `errSecAuthFailed`). A `nil` read of such a key
@@ -88,6 +92,9 @@ final class LicenseCache {
                 ? .failed : platformReadLegacyProtectedOutcome(forKey: key)
         } else if simulatedReadFailures.contains(key) {
             outcome = .failed
+        } else if let delay = simulatedReadFailureDelays[key], delay > 0 {
+            simulatedReadFailureDelays[key] = delay - 1
+            outcome = platformReadProtectedOutcome(forKey: key)
         } else if let remaining = simulatedReadFailureCounts[key], remaining > 0 {
             simulatedReadFailureCounts[key] = remaining - 1
             outcome = .failed

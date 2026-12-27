@@ -85,7 +85,7 @@ Add LicenseSeat to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/licenseseat/licenseseat-swift.git", from: "0.7.0")
+    .package(url: "https://github.com/licenseseat/licenseseat-swift.git", from: "0.7.1")
 ]
 ```
 
@@ -671,9 +671,12 @@ and pre-redirect policy; final response acceptance is still size- and URL-bound.
 
 If the Keychain is locked, keep the installation ID and any cached activation.
 A `.pending` status and `stateSnapshot().licenseStorageUnavailable` can indicate
-a temporarily unreadable activation or denial record. Wait for storage to
-unlock, then restore again. A failed legacy Keychain read blocks migration from
-older plaintext data and cannot authorize a replacement activation.
+a temporarily unreadable activation, saved decision or offline grant. A
+restore can return `LicenseSeatError.cacheError`. Keep access pending until
+a successful check. Wait for storage to unlock, then call `restoreLicense()`
+again. Avoid resetting the installation or requesting a new seat. A failed
+legacy Keychain read blocks migration from older plaintext data and cannot
+authorize a replacement activation.
 
 On Apple platforms the activation, machine file, offline token, signing keys, rollback timestamp, and default app-scoped installation identifier are stored in Keychain with `AfterFirstUnlockThisDeviceOnly`. Existing 0.4.x UserDefaults/Application Support data is migrated on first access and removed only after the protected write succeeds. Resetting a license removes grant state but intentionally retains the installation identifier so a future activation uses the same seat identity.
 
@@ -1074,7 +1077,7 @@ Check `valid` before using the response.
 | Field | Example | Purpose |
 |-------|---------|---------|
 | `sdk_name` | `swift` | Identifies the SDK platform |
-| `sdk_version` | `0.7.0` | SDK adoption tracking |
+| `sdk_version` | `0.7.1` | SDK adoption tracking |
 | `os_name` | `macOS` | Platform distribution |
 | `os_version` | `15.2.0` | OS breakdown |
 | `platform` | `native` | Runtime platform |
@@ -1190,17 +1193,17 @@ That's it! Swift Package Manager uses git tags for versioning. Once a tag is pus
 
 ```swift
 // Users can now specify the new version
-.package(url: "https://github.com/licenseseat/licenseseat-swift.git", from: "0.7.0")
+.package(url: "https://github.com/licenseseat/licenseseat-swift.git", from: "0.7.1")
 ```
 
 ### Version Requirements for Users
 
 | Requirement      | Example                         | Description                          |
 | ---------------- | ------------------------------- | ------------------------------------ |
-| `from:`          | `from: "0.7.0"`                 | 0.7.0 up to 1.0.0 (exclusive)        |
-| `exact:`         | `exact: "0.7.0"`                | Exactly version 0.7.0                |
-| `upToNextMajor:` | `.upToNextMajor(from: "0.7.0")` | 0.7.0 up to 1.0.0 (exclusive)        |
-| `upToNextMinor:` | `.upToNextMinor(from: "0.7.0")` | 0.7.x versions only                  |
+| `from:`          | `from: "0.7.1"`                 | 0.7.1 up to 1.0.0 (exclusive)        |
+| `exact:`         | `exact: "0.7.1"`                | Exactly version 0.7.1                |
+| `upToNextMajor:` | `.upToNextMajor(from: "0.7.1")` | 0.7.1 up to 1.0.0 (exclusive)        |
+| `upToNextMinor:` | `.upToNextMinor(from: "0.7.1")` | 0.7.1 up to 0.8.0 (exclusive)                  |
 | `branch:`        | `branch: "master"`              | Latest from branch (for development) |
 
 ### CI/CD

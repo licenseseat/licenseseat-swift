@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-27
+
+### Fixed
+
+- A temporary storage read failure during restoration or offline verification now keeps access pending. Retry after protected storage becomes available. The SDK preserves saved signing keys and earlier version decisions when it cannot read them.
+- Validation and machine-file checkout use a single activation lookup for the request identity. A failed read stops the request before it can use a fallback device ID.
+- The isolated Linux test runner captures a bounded backtrace when a test stalls before cleanup completes. It still fails that case without retrying it.
+
 ## [0.7.0] - 2026-12-27
 
 ### Added
@@ -269,7 +277,8 @@ with (and in places beyond) the Rust SDK.
 - Refresh README and DocC documentation against the actual 0.4.2 API and security behavior
 - Correct the initial changelog entry to the release tag that actually exists (`v0.1.0`)
 
-[Unreleased]: https://github.com/licenseseat/licenseseat-swift/compare/v0.7.0...master
+[Unreleased]: https://github.com/licenseseat/licenseseat-swift/compare/v0.7.1...master
+[0.7.1]: https://github.com/licenseseat/licenseseat-swift/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/licenseseat/licenseseat-swift/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/licenseseat/licenseseat-swift/compare/v0.5.2...v0.6.0
 [0.4.2]: https://github.com/licenseseat/licenseseat-swift/compare/v0.4.1...v0.4.2

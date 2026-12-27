@@ -189,8 +189,13 @@ public final class LicenseSeat {
     )?
 
     /// The authoritative denial established in this process (mirrors the
-    /// persisted record; see `currentAuthoritativeDecisions()`).
-    internal var authoritativeDenial: AuthoritativeDecisionRecord?
+    /// persisted record; see `currentAuthoritativeDecisions(for:)`).
+    internal var authoritativeDenial: AuthoritativeDecisionRecord? {
+        didSet { authoritativeDenialNeedsReload = false }
+    }
+    // A refusal recorded while storage was unreadable is binding in this
+    // process but cannot replace the decision history of other versions.
+    internal var authoritativeDenialNeedsReload = false
 
     /// Most recent successful heartbeat acknowledgement in this process.
     public internal(set) var lastHeartbeatResponse: HeartbeatResponse?
@@ -266,7 +271,9 @@ public final class LicenseSeat {
                let offlineResult = await quickVerifyCachedOfflineLocal() {
                 guard !Task.isCancelled, !isShutDown,
                       cachedLicenseMatches(CachedLicenseIdentity(cachedLicense)) else { return }
-                if cache.updateValidation(offlineResult, markValidatedOnline: false) {
+                if offlineResult.reportsUnavailableStorage {
+                    recordUnavailableOfflineStorage(for: cachedLicense.licenseKey)
+                } else if cache.updateValidation(offlineResult, markValidatedOnline: false) {
                     recordOfflineRuntimeTrust(offlineResult)
                     if offlineResult.valid {
                         eventBus.emit(.validationOfflineSuccess, offlineResult)

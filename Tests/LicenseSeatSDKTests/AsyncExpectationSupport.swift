@@ -1,4 +1,7 @@
 import XCTest
+#if os(Linux)
+import Glibc
+#endif
 
 /// Linux corelibs XCTest 6.2/6.3 can strand its internal async-teardown
 /// expectation after the test body and synchronous cleanup have completed.
@@ -12,10 +15,29 @@ import XCTest
 /// after the marker. A timed-out process is therefore safe to accept only when
 /// it emitted the exact zero-failure marker.
 class LicenseSeatTestCase: XCTestCase {
+    #if os(Linux)
+    // The isolated Linux runner signals the current case at its deadline.
+    // Abort synchronously to let Swift report the blocked stack and exit.
+    // No handler is installed during an ordinary swift test invocation.
+    private static let traceTimeout = ProcessInfo.processInfo.environment["LICENSESEAT_XCTEST_TRACE_TIMEOUT"] == "1"
+
+    final override class func setUp() {
+        super.setUp()
+        if traceTimeout {
+            _ = Glibc.signal(SIGALRM) { _ in Glibc.abort() }
+        }
+    }
+    #endif
+
     final override func tearDownWithError() throws {
         try super.tearDownWithError()
 
         #if os(Linux)
+        // A stall after repository cleanup belongs to XCTest's own teardown.
+        // Leave the usual timeout in effect without reporting a test crash.
+        if Self.traceTimeout {
+            _ = Glibc.signal(SIGALRM, SIG_DFL)
+        }
         let failureCount = testRun?.totalFailureCount ?? -1
         let marker = "__LICENSESEAT_XCTEST_BODY_AND_CLEANUP_COMPLETE__ " +
             "failures=\(failureCount)\n"

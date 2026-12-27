@@ -21,7 +21,11 @@ extension LicenseSeat {
         if let fingerprint, !fingerprint.isEmpty {
             return fingerprint
         }
-        if let deviceId = cache.getLicense()?.deviceId, !deviceId.isEmpty {
+        return defaultMachineFileFingerprint(cache.getLicense())
+    }
+
+    private func defaultMachineFileFingerprint(_ cached: License?) -> String {
+        if let deviceId = cached?.deviceId, !deviceId.isEmpty {
             return deviceId
         }
         return config.deviceIdentifier ?? ((try? DeviceIdentifier.generate()) ?? "")
@@ -40,9 +44,10 @@ extension LicenseSeat {
         }
         try validateRequestIdentity(productSlug: productSlug, licenseKey: licenseKey)
         try validateMachineFileCheckoutOptions(options)
-        let fingerprint = try resolveCheckoutFingerprint(options)
+        let cached = try readCachedLicense()
+        let fingerprint = try resolveCheckoutFingerprint(options, cached: cached)
 
-        let cachedIdentity = cache.getLicense()
+        let cachedIdentity = cached
             .flatMap { license -> CachedLicenseIdentity? in
                 guard license.licenseKey == licenseKey,
                       license.deviceId == fingerprint else {
@@ -132,6 +137,9 @@ extension LicenseSeat {
             )
         }
         guard cache.getPublicKey(keyId) == nil else { return }
+        guard !cache.failedReadKeys.contains(LicenseCache.Key.publicKeys) else {
+            throw LicenseSeatError.cacheError
+        }
 
         let publicKey = try await getSigningKey(keyId: keyId)
         guard cache.setPublicKey(keyId, publicKey) else {
@@ -140,10 +148,11 @@ extension LicenseSeat {
     }
 
     private func resolveCheckoutFingerprint(
-        _ options: MachineFileCheckoutOptions
+        _ options: MachineFileCheckoutOptions,
+        cached: License?
     ) throws -> String {
         let requested = try selectFingerprintAlias(options)
-        let fingerprint = requested ?? resolveMachineFileFingerprint(nil)
+        let fingerprint = requested ?? defaultMachineFileFingerprint(cached)
         // An explicit alias was already held to the strict floor above. The
         // fallback resolved from the cached activation is exempt from it.
         try validateFingerprint(
