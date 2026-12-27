@@ -140,6 +140,12 @@ public struct LicenseSeatConfig {
     /// Interval for refreshing offline token (in seconds)
     public var offlineTokenRefreshInterval: TimeInterval
 
+    /// Once the activation loaded at startup first passes online validation,
+    /// request a fresh signed grant even when the cached grant is young.
+    /// Defaults to false. This does not start validation or wait for a
+    /// refresh. A zero refresh interval or disabled offline access opts out.
+    public var refreshOfflineGrantOnRestore: Bool = false
+
     /// Determines how the SDK should behave when the network is unavailable or the
     /// backend returns an *unexpected* (≥500) server error during validation cycles.
     ///
@@ -186,14 +192,14 @@ public struct LicenseSeatConfig {
     /// Whether the legacy signed offline token remains a fallback offline
     /// artifact. Defaults to `true`.
     ///
-    /// Machine files are always preferred: offline refresh checks one out
-    /// first and offline verification tries the cached machine file first.
+    /// Refresh and verification try the machine file first. If a 0.5.x
+    /// installation cached both artifacts, a newer verified token for this
+    /// installation can replace the file when legacy tokens are enabled.
     /// When this is `true`, a machine-file checkout that fails for any reason
     /// other than an authoritative license decision (for example a server that
     /// predates the endpoint, or an API key that lacks the
     /// `licenses:machine_file` scope) falls back to the legacy
-    /// `offline-token` endpoint, and a cached legacy token is still accepted
-    /// when no valid machine file is available.
+    /// `offline-token` endpoint. A signed license refusal remains final.
     ///
     /// Set it to `false` for machine-file-only behaviour, matching the Rust
     /// SDK's default `enable_legacy_offline_tokens = false`. The Swift default

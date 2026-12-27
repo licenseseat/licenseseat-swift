@@ -826,10 +826,282 @@ final class AuthoritativeDenialTests: LicenseSeatTestCase {
     }
 }
 
+// MARK: - Signed time sample after online restoration
+
+extension AuthoritativeDenialTests {
+    private enum RestoreService {
+        case success, offline, refused, brokenGrant, checkoutRefused
+    }
+
+    /// Simulate an older server that issues signed tokens. The cached token
+    /// is young enough that the ordinary age-based refresh should not run.
+    private func installRestoreService(
+        _ service: RestoreService = .success
+    ) async throws -> (validations: RequestCounter, checkouts: RequestCounter, signedIat: Int) {
+        await sdk.waitForInitialization()
+        try cacheActivationWithValidGrant(ageSeconds: 120)
+        let fresh = try XCTUnwrap(sdk.cache.getOfflineToken())
+        let freshData = try JSONEncoder().encode(fresh)
+        try cacheActivationWithValidGrant(ageSeconds: 600)
+        let validations = RequestCounter()
+        let checkouts = RequestCounter()
+        let success = Self.respond(200, Self.validation(valid: true, code: nil, ceiling: nil))
+        let denial = Self.respond(403, ["error": ["code": "not_entitled", "message": "Refused"]])
+        MockURLProtocol.requestHandler = { request in
+            let path = request.url?.path ?? ""
+            if request.httpMethod == "POST" {
+                let body = MockURLProtocol.jsonBody(for: request)
+                XCTAssertFalse(body.isEmpty)
+                XCTAssertTrue(body["telemetry"] == nil)
+            }
+            if path.hasSuffix("/validate") {
+                _ = validations.next()
+                switch service {
+                case .offline: throw URLError(.notConnectedToInternet)
+                case .refused: return try denial(request)
+                default: return try success(request)
+                }
+            }
+            if path.hasSuffix("/machine-file") {
+                _ = checkouts.next()
+                if service == .checkoutRefused { return try denial(request) }
+                return (HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil,
+                                        headerFields: nil)!, Data())
+            }
+            guard path.hasSuffix("/offline-token") else { throw URLError(.unsupportedURL) }
+            let response = HTTPURLResponse(
+                url: request.url!, statusCode: 200, httpVersion: nil,
+                headerFields: ["Content-Type": "application/json", "Date": "Thu, 01 Jan 2099 00:00:00 GMT"]
+            )!
+            return (response, service == .brokenGrant ? Data("{}".utf8) : freshData)
+        }
+        return (validations, checkouts, fresh.token.iat)
+    }
+
+    private func launchForSample(
+        clock: ManualClockSource,
+        configure: (inout LicenseSeatConfig) -> Void = { _ in }
+    ) async {
+        var config = sdk.config
+        config.refreshOfflineGrantOnRestore = true
+        config.telemetryEnabled = false
+        config.autoValidateInterval = 3_600
+        configure(&config)
+        sdk.shutdown()
+        sdk = LicenseSeat(config: config, urlSession: Self.makeMockedSession())
+        sdk.authorizationClock = clock.makeClock()
+        await sdk.waitForInitialization()
+        await sdk.backgroundValidationTask?.value
+        await sdk.offlineSyncTask?.value
+        sdk.stopAutoValidation()
+        sdk.stopConnectivityPolling()
+        sdk.stopOfflineRefresh()
+    }
+
+    func testRestoreSampleFetchesOnFirstLaunchValidationEvenForAYoungGrant() async throws {
+        let server = try await installRestoreService()
+        let clock = ManualClockSource()
+        await launchForSample(clock: clock)
+        XCTAssertEqual(server.validations.value, 1)
+        XCTAssertEqual(server.checkouts.value, 1)
+        XCTAssertTrue(sdk.authorizationClock.hasTrustedBaseline)
+        XCTAssertEqual(sdk.cache.getOfflineToken()?.token.iat, server.signedIat)
+        let restore = await sdk.restoreLicense()
+        XCTAssertTrue(restore.restored)
+        XCTAssertEqual(sdk.currentTrustedLicenseSource, .onlineResponse)
+        XCTAssertEqual(server.validations.value, 1)
+        _ = try await sdk.validate(licenseKey: Self.licenseKey)
+        await sdk.offlineSyncTask?.value
+        XCTAssertEqual(server.checkouts.value, 1)
+        clock.elapse(60)
+        clock.wall -= 3_600
+        let expected = Double(server.signedIat + 60) - sdk.config.maxClockSkewMs / 1_000
+        XCTAssertEqual(sdk.authorizationTime().timeIntervalSince1970, expected, accuracy: 0.001)
+    }
+
+    func testRestoreSampleColdOfflineLaunchUsesOnlyTheExistingValidation() async throws {
+        let server = try await installRestoreService(.offline)
+        let clock = ManualClockSource()
+        await launchForSample(clock: clock)
+        let restore = await sdk.restoreLicense()
+        XCTAssertTrue(restore.restored)
+        XCTAssertEqual(sdk.currentTrustedLicenseSource, .signedOfflineArtifact)
+        XCTAssertFalse(sdk.authorizationClock.hasTrustedBaseline)
+        XCTAssertEqual(server.validations.value, 1)
+        XCTAssertEqual(server.checkouts.value, 0)
+    }
+
+    func testRestoreSampleNeitherStartsValidationNorTrustsTheYoungCache() async throws {
+        let server = try await installRestoreService()
+        let clock = ManualClockSource()
+        await launchForSample(clock: clock) { $0.autoValidateInterval = 0 }
+        let restore = await sdk.restoreLicense()
+        XCTAssertTrue(restore.restored)
+        XCTAssertEqual(server.validations.value, 0)
+        XCTAssertEqual(server.checkouts.value, 0)
+        XCTAssertFalse(sdk.authorizationClock.hasTrustedBaseline)
+        _ = try await sdk.validate(licenseKey: Self.licenseKey)
+        await sdk.offlineSyncTask?.value
+        XCTAssertEqual(server.checkouts.value, 1)
+        XCTAssertTrue(sdk.authorizationClock.hasTrustedBaseline)
+    }
+
+    func testRestoreSampleDoesNotOverrideRefreshOrOfflineOptOut() async throws {
+        let server = try await installRestoreService()
+        let clock = ManualClockSource()
+        await launchForSample(clock: clock) { $0.offlineTokenRefreshInterval = 0 }
+        XCTAssertEqual(server.validations.value, 1)
+        XCTAssertEqual(server.checkouts.value, 0)
+        await launchForSample(clock: clock) {
+            $0.offlineTokenRefreshInterval = 3_600
+            $0.offlineFallbackEnabled = false
+        }
+        XCTAssertEqual(server.validations.value, 2)
+        XCTAssertEqual(server.checkouts.value, 0)
+        XCTAssertFalse(sdk.authorizationClock.hasTrustedBaseline)
+    }
+
+    func testRestoreSampleRefusedOnlineValidationNeverStartsCheckout() async throws {
+        let server = try await installRestoreService(.refused)
+        let clock = ManualClockSource()
+        await launchForSample(clock: clock)
+        XCTAssertEqual(server.validations.value, 1)
+        XCTAssertEqual(server.checkouts.value, 0)
+        XCTAssertFalse(sdk.authorizationClock.hasTrustedBaseline)
+        assertInvalid()
+    }
+
+    func testRestoreSampleRefusedCheckoutKeepsTheDenialAcrossRestart() async throws {
+        let server = try await installRestoreService(.checkoutRefused)
+        let clock = ManualClockSource()
+        await launchForSample(clock: clock)
+        XCTAssertEqual(server.checkouts.value, 1)
+        XCTAssertFalse(sdk.authorizationClock.hasTrustedBaseline)
+        assertInvalid()
+        await launchForSample(clock: clock) { $0.autoValidateInterval = 0 }
+        assertInvalid()
+        XCTAssertEqual(server.checkouts.value, 1)
+    }
+
+    func testRestoreSampleBadGrantMakesNoBaselineAndDoesNotLoop() async throws {
+        let server = try await installRestoreService(.brokenGrant)
+        let clock = ManualClockSource()
+        await launchForSample(clock: clock)
+        XCTAssertEqual(server.checkouts.value, 1)
+        XCTAssertFalse(sdk.authorizationClock.hasTrustedBaseline)
+        assertGrantKept()
+        XCTAssertNotEqual(sdk.cache.getOfflineToken()?.token.iat, server.signedIat)
+        sdk.lastStaleRefresh = nil // prove the one-shot behavior independently of throttling
+        _ = try await sdk.validate(licenseKey: Self.licenseKey)
+        await sdk.offlineSyncTask?.value
+        XCTAssertEqual(server.checkouts.value, 1)
+        XCTAssertFalse(sdk.authorizationClock.hasTrustedBaseline)
+    }
+
+    func testRestoreSampleExistingSignedBaselineOrActiveCheckoutIsReused() async throws {
+        let server = try await installRestoreService()
+        let clock = ManualClockSource()
+        await launchForSample(clock: clock) { $0.autoValidateInterval = 0 }
+        await sdk.syncOfflineAssets()
+        XCTAssertTrue(sdk.authorizationClock.hasTrustedBaseline)
+        _ = try await sdk.validate(licenseKey: Self.licenseKey)
+        await sdk.offlineSyncTask?.value
+        XCTAssertEqual(server.checkouts.value, 1)
+
+        await launchForSample(clock: clock) { $0.autoValidateInterval = 0 }
+        XCTAssertFalse(sdk.authorizationClock.hasTrustedBaseline)
+        // Reserve an actual background checkout. Check coalescing on the
+        // main actor before the queued task has a chance to start.
+        let current = try XCTUnwrap(sdk.currentLicense())
+        sdk.startOfflineAssetSync()
+        let checkout = try XCTUnwrap(sdk.currentOfflineSyncRequestID)
+        sdk.refreshOfflineGrantAfterValidation(for: LicenseSeat.CachedLicenseIdentity(current))
+        XCTAssertEqual(sdk.currentOfflineSyncRequestID, checkout)
+        await sdk.offlineSyncTask?.value
+        XCTAssertEqual(server.checkouts.value, 2)
+        _ = try await sdk.validate(licenseKey: Self.licenseKey)
+        await sdk.offlineSyncTask?.value
+        XCTAssertEqual(server.checkouts.value, 2)
+    }
+
+    func testRestoreSampleExplicitOnlineRestoreAfterMissingGrant() async throws {
+        let server = try await installRestoreService()
+        sdk.cache.clearOfflineToken()
+        let clock = ManualClockSource()
+        await launchForSample(clock: clock) { $0.autoValidateInterval = 0 }
+        XCTAssertEqual(server.validations.value, 0)
+        XCTAssertEqual(server.checkouts.value, 0)
+        let result = await sdk.restoreLicense()
+        XCTAssertTrue(result.restored)
+        await sdk.offlineSyncTask?.value
+        XCTAssertEqual(server.validations.value, 1)
+        XCTAssertEqual(server.checkouts.value, 1)
+        XCTAssertTrue(sdk.authorizationClock.hasTrustedBaseline)
+    }
+
+    func testRestoreSampleDoesNotAdvanceClockWhenTheGrantCannotBeSaved() async throws {
+        let server = try await installRestoreService()
+        let clock = ManualClockSource()
+        await launchForSample(clock: clock) { $0.autoValidateInterval = 0 }
+        sdk.cache.simulatedWriteFailures = [LicenseCache.Key.offlineToken]
+        let online = try await sdk.validate(licenseKey: Self.licenseKey)
+        await sdk.offlineSyncTask?.value
+        XCTAssertTrue(online.valid)
+        XCTAssertEqual(server.checkouts.value, 1)
+        XCTAssertFalse(sdk.authorizationClock.hasTrustedBaseline)
+        assertGrantKept()
+        XCTAssertNotEqual(sdk.cache.getOfflineToken()?.token.iat, server.signedIat)
+    }
+
+    func testRestoreSampleQueuedRefreshIsFencedBeforeDispatch() async throws {
+        let server = try await installRestoreService()
+        let clock = ManualClockSource()
+        for operation in ["cancel", "shutdown", "deny"] {
+            await launchForSample(clock: clock) { $0.autoValidateInterval = 0 }
+            let current = try XCTUnwrap(sdk.currentLicense())
+            sdk.refreshOfflineGrantAfterValidation(for: LicenseSeat.CachedLicenseIdentity(current))
+            let queued = try XCTUnwrap(sdk.offlineSyncTask)
+            switch operation {
+            case "cancel": queued.cancel()
+            case "shutdown": sdk.shutdown()
+            default:
+                XCTAssertTrue(sdk.recordAuthoritativeDenial(
+                    code: "not_entitled", message: nil, ceiling: nil, for: current
+                ))
+            }
+            await queued.value
+            XCTAssertEqual(server.checkouts.value, 0, operation)
+            XCTAssertFalse(sdk.authorizationClock.hasTrustedBaseline)
+        }
+    }
+
+    func testRestoreSampleDoesNotFollowAReplacementActivation() async throws {
+        let server = try await installRestoreService()
+        let clock = ManualClockSource()
+        await launchForSample(clock: clock) { $0.autoValidateInterval = 0 }
+        let current = try XCTUnwrap(sdk.currentLicense())
+        XCTAssertTrue(sdk.cache.setLicense(License(
+            licenseKey: current.licenseKey, deviceId: current.deviceId, activationId: "replacement",
+            activatedAt: current.activatedAt, lastValidated: current.lastValidated
+        )))
+        _ = try await sdk.validate(licenseKey: Self.licenseKey)
+        await sdk.offlineSyncTask?.value
+        XCTAssertEqual(server.validations.value, 1)
+        XCTAssertEqual(server.checkouts.value, 0)
+        XCTAssertFalse(sdk.authorizationClock.hasTrustedBaseline)
+    }
+}
+
 /// Counts requests across the URLProtocol threads.
 private final class RequestCounter: @unchecked Sendable {
     private let lock = NSLock()
     private var count = 0
+
+    var value: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return count
+    }
 
     func next() -> Int {
         lock.lock()

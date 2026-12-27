@@ -258,12 +258,18 @@ struct TelemetryPayload: Encodable, Sendable {
     }
 
     private static func currentLanguage() -> String? {
+        // Swift 5.10's Linux Foundation lacks Locale.language. The wildcard
+        // in the Apple runtime check alone would still compile that call.
+        #if canImport(Darwin) || canImport(FoundationInternationalization)
         if #available(macOS 13, iOS 16, tvOS 16, watchOS 9, *) {
             return Locale.current.language.languageCode?.identifier
-        } else {
-            let id = Locale.current.identifier
-            return id.components(separatedBy: CharacterSet(charactersIn: "_-")).first
         }
+        #endif
+        return fallbackLanguage(from: Locale.current.identifier)
+    }
+
+    static func fallbackLanguage(from identifier: String) -> String? {
+        identifier.components(separatedBy: CharacterSet(charactersIn: "_-")).first
     }
 
     private static func currentScreenResolution() -> String? {

@@ -100,6 +100,12 @@ Then add the dependency to your target:
 )
 ```
 
+LicenseSeat accepts Swift Crypto `3.15.1..<6.0.0`. SwiftPM can keep a compatible
+3.x pin on older toolchains. The [MCP Swift SDK 1.0.0](https://github.com/modelcontextprotocol/swift-sdk/blob/1.0.0/Package.swift)
+requires Swift tools 6.2.3 and Swift Crypto `4.0.0..<6.0.0`. When adding MCP to an
+app pinned to 3.x, let SwiftPM resolve the app's dependencies again and review
+the updated `Package.resolved`.
+
 ### Xcode
 
 1. Open your project in Xcode
@@ -390,8 +396,8 @@ if result.valid {
 ### Restoring and Inspecting State
 
 ```swift
-// Re-establish the cached activation at launch (online, with the configured
-// offline fallback). Never throws; failures land in `result.error`.
+// A verified local grant can complete restoration before online validation.
+// Check restore.error for any failure.
 let restore = await licenseSeat.restoreLicense()
 if restore.restored { unlockApp() }
 
@@ -431,6 +437,7 @@ licenseSeat.lastHealthResponse; licenseSeat.lastHealthError
 | `retryDelay`                | `TimeInterval`        | `1`                                | Base retry delay (exponential backoff)   |
 | `offlineFallbackMode`       | `OfflineFallbackMode` | `.networkOnly`                     | Offline fallback strategy                |
 | `offlineTokenRefreshInterval` | `TimeInterval`      | `259200` (72 hours)                | Offline artifact refresh interval (machine file first, then legacy token) |
+| `refreshOfflineGrantOnRestore` | `Bool`             | `false`                           | Attempt a signed refresh on the first successful online validation of the startup activation |
 | `legacyOfflineTokensEnabled` | `Bool`               | `true`                             | Keep the legacy offline token as a fallback when no machine file can be issued or verified (`false` = machine files only, the Rust default) |
 | `offlineFallbackEnabled`    | `Bool`                | `true`                             | Whether a cached signed grant may authorize the app while offline |
 | `maxOfflineDays`            | `Int`                 | `0`                                | Additional host-side signed-grant age cap; `0` adds no cap (the grant's own expiry governs), enabled values are `1...36,600` |
@@ -563,9 +570,19 @@ default), it falls back to the legacy **offline token**. An authoritative
 license decision from either endpoint (revoked, expired, suspended, device
 not activated, …) invalidates the cached license instead of falling back.
 
-`verifyCachedOffline()` and launch-time verification use the same order: the
-cached machine file, bound to the cached activation's license key,
-fingerprint, and activation id, then (when enabled) the cached legacy token.
+`verifyCachedOffline()` and launch-time verification normally try the cached
+machine file first, then the legacy token when enabled. The file must match
+the cached activation ID, license key, product and fingerprint. The token
+binds the same license, product and fingerprint.
+
+An upgrade from 0.5.x can leave both artifacts on the device. When both can
+be verified locally, the SDK keeps the grant with the later signed issue
+time. A tie favors the machine file. Each grant keeps its own deadline and
+features. A newer valid token can replace a file whose **artifact lifetime**
+alone has elapsed. The expired file still fails `verifyMachineFile()`.
+License refusals, clock checks, `maxOfflineDays` and the offline opt-outs
+still apply. If the device cannot save the decision, restore access to
+local storage and retry validation.
 
 Activation schedules the first grant in the background. Listen for
 `offlineAssets:ready` or `offlineAssets:fetchError` before activation if you
@@ -694,7 +711,8 @@ What the SDK defends against offline, and what it deliberately does not:
 - **Limit: cold offline sessions.** Before any artifact refresh in this
   process, only the watermark applies. The local clock is never treated as
   trusted: a clock corrected by NTP and a deliberate rollback look identical,
-  and trusting either would lock legitimate users out early.
+  and trusting either would lock legitimate users out early. To request an
+  early signed sample when online, see [Refresh after restart](#refresh-after-restart).
 - **Limit: tolerance window.** A rollback smaller than `maxClockSkewMs` below
   the floor or the watermark is accepted, by design.
 - **Limit: server time.** Signed issuance times come from the licensing
@@ -1030,6 +1048,26 @@ or the configured refresh interval, whichever comes first, the SDK schedules a
 background refresh. A zero refresh interval disables this additional check.
 A failed attempt is throttled. Neither cached dates nor a retry grant access.
 
+To establish a signed time sample earlier, set this option before creating
+the SDK instance. It is off by default.
+
+```swift
+config.refreshOfflineGrantOnRestore = true
+```
+
+The first successful online validation of the activation loaded at startup
+can now schedule a background checkout even if the cached grant is young.
+An existing signed time sample or an in-flight checkout avoids the extra
+request. Only the signed issue time of a freshly fetched, verified and
+stored grant can establish the clock floor.
+
+`restoreLicense()` can finish locally. It does not wait for this refresh.
+Setting `autoValidateInterval` to zero still disables automatic validation.
+In that case a successful online validation you request can trigger the
+opt-in. A zero `offlineTokenRefreshInterval` or `offlineFallbackEnabled = false`
+disables the extra checkout. Listen for `offlineAssets:ready` and
+`offlineAssets:fetchError` to distinguish refresh success from failure.
+
 Read updated license metadata from `result.license.metadata` after a successful
 online validation. The matching cached license exposes the same snapshot at
 `currentLicense()?.metadata`. Stored values do not update until another
@@ -1227,6 +1265,9 @@ swift test --filter EntitlementTests
 
 # Generate code coverage
 swift test --enable-code-coverage
+
+# Build a separate app with MCP Swift SDK 1.0.0 using Swift 6.2.3 or later
+Scripts/test-mcp-compatibility.sh
 ```
 
 The SDK includes 170+ tests covering:

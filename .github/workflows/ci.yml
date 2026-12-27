@@ -25,8 +25,8 @@ jobs:
           # hosted image, and still needs the committed SwiftASN1 1.4.0 lock
           # (1.7.x manifests are tools-version 6.1). Xcode 15.4 / Swift 5.10
           # left with macos-14 (retired 2026-11-02) and has no hosted
-          # replacement; Linux 5.10 cannot stand in, since the SDK relies on
-          # Foundation APIs that 5.10's corelibs-foundation lacks.
+          # replacement. A Swift 5.10 Linux build checks portable code.
+          # Apple framework availability still needs an Xcode host.
           - xcode: "16.2"
             runner: macos-15
           # Xcode 26.3 - Swift 6.2 (macOS 26)

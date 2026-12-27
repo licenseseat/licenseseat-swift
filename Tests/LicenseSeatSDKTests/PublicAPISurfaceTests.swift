@@ -20,11 +20,14 @@ final class PublicAPISurfaceTests: LicenseSeatTestCase {
             TimeInterval, Int, TimeInterval, Bool, Bool, String?, String?, TimeInterval,
             LicenseSeatConfig.OfflineFallbackMode, Bool, Int, TimeInterval
         ) -> LicenseSeatConfig = LicenseSeatConfig.init
-        let config = makeConfig(
+        var config = makeConfig(
             "https://example.invalid", nil, Self.testProductSlug, "sample_", nil,
             900, 600, 60, 10, 2, 1, false, false, "2.0", "44", 7200, .always, false, 5, 60000
         )
         XCTAssertNil(config.softwareVersion)
+        XCTAssertFalse(config.refreshOfflineGrantOnRestore)
+        config.refreshOfflineGrantOnRestore = true
+        XCTAssertTrue(config.refreshOfflineGrantOnRestore)
         XCTAssertFalse(config.telemetryEnabled)
         XCTAssertEqual(config.appVersion, "2.0")
         XCTAssertEqual(config.appBuild, "44")

@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Set `softwareVersion` to send the app version on activation, validation, heartbeats and offline-grant requests even with telemetry off. The updates entitlement can expose an inclusive minimum and an exclusive upper version.
 - Read refreshed metadata from `currentLicense()?.metadata` after online validation.
+- Set `refreshOfflineGrantOnRestore` to request an early signed time sample after online validation of a restored activation. The default keeps the existing refresh schedule.
 
 ### Changed
 
@@ -21,6 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Allow SwiftPM to share Swift Crypto 4.x or 5.x with the MCP Swift SDK while keeping compatible 3.x pins starting at 3.15.1.
+- Restore Swift 5.10 Linux builds by using the existing locale identifier fallback where Foundation lacks `Locale.language`.
+- Reconcile matching machine files and legacy tokens left by 0.5.x using their verified signed issue times. A newer valid token can replace an expired file on offline launch. Failed decision writes no longer expose older features.
 - Retain the original `LicenseSeatConfig` and `Entitlement` initializer signatures for apps that pass them as functions.
 - An explicit machine-file checkout immediately after activation now takes precedence over the earlier queued refresh. Linux clients persist validated grants and installation IDs before a short-lived process exits.
 - Refresh aging offline grants after successful online checks. Preserve a server denial of the current seat or a refusal from a background machine-file or legacy token refresh across an outage and relaunch.

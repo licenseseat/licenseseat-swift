@@ -34,6 +34,15 @@ extension LicenseSeat {
         }
     }
 
+    /// A failed decision write can leave a broader, older validation in
+    /// storage. Block its use until verification can be committed again.
+    func recordOfflineWriteFailure(_ result: ValidationResponse) {
+        runtimeTrust = nil
+        lastOfflineValidation = result.valid ? makeOfflineValidationResponse(
+            valid: false, code: "cache_error", expectedLicenseKey: result.license.key
+        ) : result
+    }
+
     /// The trust record, only while it still describes the cached activation.
     private var currentRuntimeTrust: TrustedLicenseSource? {
         guard let runtimeTrust, cachedLicenseMatches(runtimeTrust.identity) else {

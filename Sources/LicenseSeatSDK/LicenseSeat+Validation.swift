@@ -215,7 +215,7 @@ private extension LicenseSeat {
                 throw LicenseSeatError.cacheError
             }
             if validatesCachedLicense, let identity = context.cachedIdentity {
-                refreshStaleOfflineGrant(for: identity)
+                refreshOfflineGrantAfterValidation(for: identity)
             }
             eventBus.emit(.validationSuccess, result)
             return
@@ -276,9 +276,8 @@ private extension LicenseSeat {
             offlineResult,
             markValidatedOnline: false
         ) else {
-            runtimeTrust = nil
+            recordOfflineWriteFailure(offlineResult)
             if !offlineResult.valid {
-                lastOfflineValidation = offlineResult
                 eventBus.emit(.validationOfflineFailed, offlineResult)
             }
             throw LicenseSeatError.cacheError

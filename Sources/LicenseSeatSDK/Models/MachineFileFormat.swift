@@ -15,6 +15,9 @@ import Foundation
 struct MachineFileVerificationFailure: Error {
     let code: String
     let message: String
+
+    /// Ordering evidence only. No rejected payload is returned to the caller.
+    var expiredFileIssuance: Int?
 }
 
 /// Wire constants and pure predicates for the `aes-256-gcm+ed25519` artifact.

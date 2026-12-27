@@ -53,6 +53,22 @@ extension LicenseCache {
         removeLegacyData(forKey: Key.machineFile)
     }
 
+    /// A failed read is not proof of deletion. Never delete the surviving
+    /// grant or treat a partial migration as a successful replacement.
+    func retireSupersededArtifact(_ key: String) -> Bool {
+        guard key == Key.machineFile || key == Key.offlineToken,
+              !simulatedWriteFailures.contains(key) else { return false }
+        let survivor = key == Key.machineFile ? Key.offlineToken : Key.machineFile
+        guard case .found = readProtectedOutcome(forKey: survivor) else { return false }
+        if case .failed = readProtectedOutcome(forKey: key, legacy: true) { return false }
+        guard !Task.isCancelled else { return false }
+        deleteProtectedData(forKey: key)
+        removeLegacyData(forKey: key)
+        guard case .notFound = readProtectedOutcome(forKey: key),
+              case .notFound = readProtectedOutcome(forKey: key, legacy: true) else { return false }
+        return legacyPrefixed(key).flatMap { userDefaults.object(forKey: $0) } == nil
+    }
+
     // MARK: - Signing Keys
 
     func getPublicKey(_ keyId: String) -> String? {

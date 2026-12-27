@@ -460,17 +460,28 @@ extension LicenseSeat {
         anchorSignedIssuance(offlineToken.token.iat)
     }
 
-    /// A process that restarts before every timer tick must still renew its
-    /// grant. Cached dates affect scheduling only, never authorization.
-    func refreshStaleOfflineGrant(for identity: CachedLicenseIdentity, now: Date = Date()) {
+    /// Called only after online acceptance of the cached activation. A host
+    /// can request one signed clock sample without changing validation cadence.
+    func refreshOfflineGrantAfterValidation(for identity: CachedLicenseIdentity, now: Date = Date()) {
         let interval = config.offlineTokenRefreshInterval
         guard !isShutDown, !Task.isCancelled, config.offlineAuthorityEnabled,
               interval.isFinite, interval >= 1, interval <= LicenseSeatConfig.maximumScheduledInterval,
-              currentOfflineSyncRequestID == nil, cachedLicenseMatches(identity),
-              !authoritativeDenialApplies() else { return }
+              cachedLicenseMatches(identity), !authoritativeDenialApplies() else { return }
+
+        // Consume once, even if an explicit checkout is already running. A
+        // signed grant fetched earlier in this process already set the floor.
+        let needsSample = pendingRestoreSample == identity && !authorizationClock.hasTrustedBaseline
+        pendingRestoreSample = nil
+        guard currentOfflineSyncRequestID == nil else { return }
         if let prior = lastStaleRefresh, prior.identity == identity,
            now.timeIntervalSince(prior.at) < min(900, interval) { return }
+        guard needsSample || cachedGrantNeedsRefresh(at: now, interval: interval) else { return }
+        lastStaleRefresh = (identity, now)
+        startOfflineAssetSync()
+    }
 
+    /// Cached dates only schedule ordinary renewals. They never anchor time.
+    private func cachedGrantNeedsRefresh(at now: Date, interval: TimeInterval) -> Bool {
         let issued: Date
         let expires: Date
         if let file = cache.getMachineFile() {
@@ -481,15 +492,13 @@ extension LicenseSeat {
             expires = Date(timeIntervalSince1970: TimeInterval(token.exp))
         } else {
             // Initial acquisition belongs to the activation's own sync.
-            return
+            return false
         }
 
         let localLimit = config.maxOfflineDays > 0 ? TimeInterval(config.maxOfflineDays) * 86_400 : .infinity
         let lifetime = min(expires.timeIntervalSince(issued), localLimit)
         let threshold = min(interval, 86_400, max(1, lifetime / 3))
-        guard issued > now || now.timeIntervalSince(issued) >= threshold else { return }
-        lastStaleRefresh = (identity, now)
-        startOfflineAssetSync()
+        return issued > now || now.timeIntervalSince(issued) >= threshold
     }
 
     /// Schedule periodic offline refresh

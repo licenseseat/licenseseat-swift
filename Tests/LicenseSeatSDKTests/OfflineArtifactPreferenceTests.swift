@@ -34,6 +34,7 @@ final class OfflineArtifactPreferenceTests: LicenseSeatTestCase {
         let fingerprint: String
         let productSlug: String
         let activationId: String
+        let issuedAtUnix: Int
         let cases: [String: Case]
 
         enum CodingKeys: String, CodingKey {
@@ -43,6 +44,7 @@ final class OfflineArtifactPreferenceTests: LicenseSeatTestCase {
             case fingerprint
             case productSlug = "product_slug"
             case activationId = "activation_id"
+            case issuedAtUnix = "issued_at_unix"
             case cases
         }
     }
@@ -63,6 +65,7 @@ final class OfflineArtifactPreferenceTests: LicenseSeatTestCase {
     private var sdk: LicenseSeat!
     private var storagePrefix = ""
     private let tokenSigningKey = Curve25519.Signing.PrivateKey()
+    private lazy var pairClock = ManualClockSource(wall: Double(pairNow))
 
     nonisolated private static func makeMockedSession() -> URLSession {
         let configuration = URLSessionConfiguration.ephemeral
@@ -134,8 +137,14 @@ final class OfflineArtifactPreferenceTests: LicenseSeatTestCase {
         try JSONDecoder().decode(MachineFileResponse.self, from: responseData(name)).machineFile
     }
 
-    private func signedToken(expiresIn seconds: Int = 30 * 86_400) throws -> OfflineTokenResponse {
-        let now = Int(Date().timeIntervalSince1970)
+    private func signedToken(
+        expiresIn seconds: Int = 30 * 86_400,
+        now: Int = Int(Date().timeIntervalSince1970),
+        issuedAt: Int? = nil,
+        licenseExpiresAt: Int? = nil,
+        fingerprint: String = fixture.fingerprint
+    ) throws -> OfflineTokenResponse {
+        let issuance = issuedAt ?? (now - 60)
         let payload = OfflineTokenResponse.TokenPayload(
             schemaVersion: 1,
             licenseKey: Self.fixture.licenseKey,
@@ -143,11 +152,11 @@ final class OfflineArtifactPreferenceTests: LicenseSeatTestCase {
             planKey: "legacy-plan",
             mode: "hardware_locked",
             seatLimit: 5,
-            deviceId: Self.fixture.fingerprint,
-            iat: now - 60,
+            deviceId: fingerprint,
+            iat: issuance,
             exp: now + seconds,
-            nbf: now - 60,
-            licenseExpiresAt: nil,
+            nbf: issuance,
+            licenseExpiresAt: licenseExpiresAt,
             kid: Self.tokenKeyId,
             entitlements: [],
             metadata: nil
@@ -708,16 +717,15 @@ final class OfflineArtifactPreferenceTests: LicenseSeatTestCase {
     }
 
     func testADefinitiveMachineFileVerdictIsNotOverriddenByAnOlderToken() async throws {
-        // E.g. the license end date was moved earlier: the newer machine file
-        // says expired; an older token must not resurrect the grant.
-        XCTAssertTrue(sdk.cache.setMachineFile(try Self.machineFile("expired")))
-        XCTAssertTrue(sdk.cache.setOfflineToken(try signedToken()))
-        XCTAssertTrue(sdk.cache.setPublicKey(Self.tokenKeyId, tokenPublicKey))
+        // The expired fixture was issued 400 days before the standard file.
+        // Give the token an explicitly earlier signed iat, independent of the test date.
+        try await seedPair(file: "expired", tokenIssuedAt: Self.fixture.issuedAtUnix - 401 * 86_400)
 
         let result = await sdk.verifyCachedOffline()
 
         XCTAssertFalse(result.valid)
         XCTAssertEqual(result.code, "token_expired")
+        XCTAssertNotNil(sdk.currentMachineFile)
     }
 
     func testAMachineFileThatCannotVouchFallsBackToTheLegacyToken() async throws {
@@ -797,6 +805,341 @@ final class OfflineArtifactPreferenceTests: LicenseSeatTestCase {
         guard case .offlineValid = sdk.getStatus() else {
             return XCTFail("expected offlineValid, got \(sdk.getStatus())")
         }
+    }
+}
+
+// MARK: - Caches written by 0.5.x before machine files and tokens retired each other
+
+extension OfflineArtifactPreferenceTests {
+    private var pairNow: Int { Self.fixture.issuedAtUnix + 86_400 }
+
+    private func seedPair(file: String, tokenIssuedAt: Int) async throws {
+        await sdk.waitForInitialization()
+        sdk.authorizationClock = pairClock.makeClock()
+        XCTAssertTrue(sdk.cache.setMachineFile(try Self.machineFile(file)))
+        XCTAssertTrue(sdk.cache.setPublicKey(Self.tokenKeyId, tokenPublicKey))
+        XCTAssertTrue(sdk.cache.setOfflineToken(try signedToken(
+            now: pairNow, issuedAt: tokenIssuedAt, licenseExpiresAt: pairNow + 600
+        )))
+    }
+
+    private func reloadPair(
+        writeFailures: Set<String> = [],
+        configure: (inout LicenseSeatConfig) -> Void = { _ in }
+    ) async {
+        var config = makeConfig()
+        configure(&config)
+        sdk.shutdown()
+        sdk = LicenseSeat(config: config, urlSession: Self.makeMockedSession())
+        sdk.authorizationClock = pairClock.makeClock()
+        sdk.cache.simulatedWriteFailures = writeFailures
+        await sdk.waitForInitialization()
+    }
+
+    private func assertPairRetained(file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertNotNil(sdk.currentMachineFile, file: file, line: line)
+        XCTAssertNotNil(sdk.cache.getOfflineToken(), file: file, line: line)
+    }
+
+    func testDualCacheExpiredFileYieldsToNewerSignedTokenOnOfflineLaunchAndReload() async throws {
+        try await seedPair(file: "expired", tokenIssuedAt: pairNow - 60)
+        let inspection = try sdk.verifyMachineFile(XCTUnwrap(sdk.currentMachineFile))
+        XCTAssertFalse(inspection.valid)
+        XCTAssertEqual(inspection.code, "token_expired")
+        XCTAssertNil(inspection.payload)
+        let paths = PathRecorder()
+        MockURLProtocol.requestHandler = { request in
+            paths.append(request.url?.path ?? "")
+            throw URLError(.notConnectedToInternet)
+        }
+        for _ in 0..<2 {
+            await reloadPair()
+            guard case .offlineValid = sdk.getStatus() else {
+                return XCTFail("The newer signed token should authorize the upgrade offline")
+            }
+            XCTAssertTrue(sdk.currentMachineFile == nil)
+            XCTAssertNotNil(sdk.cache.getOfflineToken())
+            XCTAssertEqual(sdk.currentLicense()?.validation?.license.planKey, "legacy-plan")
+        }
+        XCTAssertTrue(paths.paths.allSatisfy { $0.hasSuffix("/health") })
+    }
+
+    func testDualCacheNewerTokenReplacesBroaderGrantAndKeepsItsOwnDeadline() async throws {
+        try await seedPair(file: "valid", tokenIssuedAt: pairNow - 60)
+        let file = try XCTUnwrap(sdk.currentMachineFile)
+        // The unsigned wrapper claims a later issuance than either signed artifact.
+        XCTAssertTrue(sdk.cache.setMachineFile(MachineFile(
+            certificate: file.certificate, issuedAt: Date(timeIntervalSince1970: Double(pairNow + 600))
+        )))
+        let result = await sdk.verifyCachedOffline()
+        XCTAssertTrue(result.valid, result.code ?? "")
+        XCTAssertEqual(result.license.planKey, "legacy-plan")
+        XCTAssertTrue(result.license.activeEntitlements.isEmpty)
+        XCTAssertEqual(result.verifiedOfflineDeadline, Date(timeIntervalSince1970: Double(pairNow + 600)))
+        XCTAssertTrue(sdk.currentMachineFile == nil)
+        await reloadPair()
+        XCTAssertFalse(sdk.checkEntitlement("pro").active)
+        XCTAssertEqual(sdk.currentLicense()?.validation?.license.planKey, "legacy-plan")
+        pairClock.elapse(600)
+        guard case .offlineInvalid = sdk.getStatus() else {
+            return XCTFail("The selected signed license deadline must remain exclusive")
+        }
+    }
+
+    func testDualCacheNewerMachineFileRetiresOlderToken() async throws {
+        try await seedPair(file: "valid", tokenIssuedAt: Self.fixture.issuedAtUnix - 1)
+        let result = await sdk.verifyCachedOffline()
+        XCTAssertTrue(result.valid, result.code ?? "")
+        XCTAssertEqual(result.license.planKey, "pro")
+        XCTAssertTrue(sdk.cache.getOfflineToken() == nil)
+        await reloadPair()
+        XCTAssertTrue(sdk.checkEntitlement("pro").active)
+    }
+
+    func testDualCacheEqualSignedIssueTimesKeepMachineFilePrecedence() async throws {
+        try await seedPair(file: "valid", tokenIssuedAt: Self.fixture.issuedAtUnix)
+        let result = await sdk.verifyCachedOffline()
+        XCTAssertTrue(result.valid, result.code ?? "")
+        XCTAssertEqual(result.license.planKey, "pro")
+        XCTAssertNotNil(sdk.currentMachineFile)
+    }
+
+    func testDualCacheUnverifiedOrForeignTokenNeverRetiresExpiredFile() async throws {
+        try await seedPair(file: "expired", tokenIssuedAt: pairNow - 60)
+        let token = try XCTUnwrap(sdk.cache.getOfflineToken())
+        let other = try signedToken(now: pairNow, issuedAt: pairNow - 30, fingerprint: "other-device")
+        for candidate in [
+            other,
+            OfflineTokenResponse(
+                object: token.object, token: token.token, signature: other.signature, canonical: token.canonical
+            ),
+            OfflineTokenResponse(
+                object: token.object, token: token.token, signature: token.signature, canonical: other.canonical
+            ),
+            try signedToken(expiresIn: -1, now: pairNow),
+            try signedToken(now: pairNow, licenseExpiresAt: pairNow),
+            try signedToken(now: pairNow, issuedAt: pairNow + 86_400)
+        ] {
+            XCTAssertTrue(sdk.cache.setOfflineToken(candidate))
+            let result = await sdk.verifyCachedOffline()
+            XCTAssertFalse(result.valid)
+            XCTAssertEqual(result.code, "token_expired")
+            assertPairRetained()
+        }
+    }
+
+    func testDualCacheNewerSignedRefusalCannotReviveBroaderMachineGrant() async throws {
+        try await seedPair(file: "valid", tokenIssuedAt: pairNow - 60)
+        pairClock.elapse(600)
+        let result = await sdk.verifyCachedOffline()
+        XCTAssertFalse(result.valid)
+        XCTAssertEqual(result.code, "license_expired")
+        assertPairRetained()
+        await reloadPair()
+        XCTAssertFalse(sdk.checkEntitlement("pro").active)
+        assertPairRetained()
+    }
+
+    func testDualCacheOptOutAndAgeCapPreserveTheOriginalRefusal() async throws {
+        try await seedPair(file: "expired", tokenIssuedAt: pairNow - 60)
+        await reloadPair { $0.legacyOfflineTokensEnabled = false }
+        let fileOnly = await sdk.verifyCachedOffline()
+        XCTAssertFalse(fileOnly.valid)
+        XCTAssertEqual(fileOnly.code, "token_expired")
+        assertPairRetained()
+        await reloadPair { $0.offlineFallbackEnabled = false }
+        let onlineOnly = await sdk.verifyCachedOffline()
+        XCTAssertFalse(onlineOnly.valid)
+        XCTAssertEqual(onlineOnly.code, "offline_disabled")
+        assertPairRetained()
+        await reloadPair { $0.maxOfflineDays = 30 }
+        let capped = await sdk.verifyCachedOffline()
+        XCTAssertFalse(capped.valid)
+        XCTAssertEqual(capped.code, "token_expired")
+        assertPairRetained()
+    }
+
+    func testDualCacheClockRollbackAndUnavailableWatermarkDoNotMigrate() async throws {
+        try await seedPair(file: "valid", tokenIssuedAt: pairNow - 60)
+        sdk.cache.simulatedWriteFailures = [LicenseCache.Key.lastSeenTimestamp]
+        let failedWrite = await sdk.verifyCachedOffline()
+        XCTAssertFalse(failedWrite.valid)
+        XCTAssertEqual(failedWrite.code, "cache_error")
+        assertPairRetained()
+        sdk.cache.simulatedWriteFailures = []
+        XCTAssertTrue(sdk.cache.setLastSeenTimestamp(Double(pairNow + 86_400)))
+        let rollback = await sdk.verifyCachedOffline()
+        XCTAssertFalse(rollback.valid)
+        XCTAssertEqual(rollback.code, "clock_tamper")
+        assertPairRetained()
+        XCTAssertTrue(sdk.cache.setMachineFile(try Self.machineFile("expired")))
+        let expired = await sdk.verifyCachedOffline()
+        XCTAssertFalse(expired.valid)
+        XCTAssertEqual(expired.code, "token_expired")
+        assertPairRetained()
+    }
+
+    func testDualCacheLicenseExpiryBehindArtifactExpiryRemainsFinal() async throws {
+        try await seedPair(file: "expired", tokenIssuedAt: pairNow - 60)
+        // The signed file license ends in 2099. Pass that date while staying
+        // within this test configuration's maximum offline age.
+        pairClock.elapse(75 * 365 * 86_400)
+        XCTAssertTrue(sdk.cache.setOfflineToken(try signedToken(now: Int(pairClock.wall))))
+        let result = await sdk.verifyCachedOffline()
+        XCTAssertFalse(result.valid)
+        XCTAssertEqual(result.code, "token_expired")
+        assertPairRetained()
+    }
+
+    func testDualCacheUnavailableStorageDoesNotResembleAnAbsentArtifact() async throws {
+        try await seedPair(file: "valid", tokenIssuedAt: pairNow - 60)
+        for key in [LicenseCache.Key.machineFile, LicenseCache.Key.offlineToken] {
+            sdk.cache.simulatedReadFailures = [key]
+            let explicit = await sdk.verifyCachedOffline()
+            let quick = await sdk.quickVerifyCachedOfflineLocal()
+            XCTAssertFalse(explicit.valid)
+            XCTAssertEqual(explicit.code, "cache_error")
+            XCTAssertEqual(quick?.valid, false)
+            XCTAssertEqual(quick?.code, "cache_error")
+            sdk.cache.simulatedReadFailures = []
+            assertPairRetained()
+        }
+    }
+
+    func testDualCacheNoSigningKeyDoesNotRepairOrDiscardAnExpiredFile() async throws {
+        try await seedPair(file: "expired", tokenIssuedAt: pairNow - 60)
+        sdk.cache.deleteProtectedData(forKey: LicenseCache.Key.publicKeys)
+        XCTAssertTrue(sdk.cache.setPublicKey(Self.fixture.keyId, Self.fixture.publicKey))
+        let paths = try installServer { _ in throw URLError(.notConnectedToInternet) }
+        await reloadPair()
+        let result = await sdk.verifyCachedOffline()
+        XCTAssertFalse(result.valid)
+        XCTAssertEqual(result.code, "token_expired")
+        XCTAssertTrue(paths.paths.allSatisfy { $0.hasSuffix("/health") })
+        assertPairRetained()
+    }
+
+    func testDualCacheFailedRetirementDoesNotExposeTheBroaderGrantAndRetriesOnReload() async throws {
+        try await seedPair(file: "valid", tokenIssuedAt: pairNow - 60)
+        sdk.cache.simulatedWriteFailures = [LicenseCache.Key.machineFile]
+        let failed = await sdk.verifyCachedOffline()
+        XCTAssertFalse(failed.valid)
+        XCTAssertEqual(failed.code, "cache_error")
+        assertPairRetained()
+        sdk.cache.simulatedWriteFailures = []
+        sdk.cache.simulatedLegacyReadFailures = [LicenseCache.Key.machineFile]
+        let unavailable = await sdk.verifyCachedOffline()
+        XCTAssertFalse(unavailable.valid)
+        XCTAssertEqual(unavailable.code, "cache_error")
+        sdk.cache.simulatedLegacyReadFailures = []
+        assertPairRetained()
+        await reloadPair()
+        XCTAssertTrue(sdk.currentMachineFile == nil)
+        XCTAssertEqual(sdk.currentLicense()?.validation?.license.planKey, "legacy-plan")
+        XCTAssertFalse(sdk.checkEntitlement("pro").active)
+    }
+
+    private func cacheBroaderPreviousDecision() async throws {
+        await sdk.waitForInitialization()
+        sdk.authorizationClock = pairClock.makeClock()
+        XCTAssertTrue(sdk.cache.setMachineFile(try Self.machineFile("valid")))
+        let previous = await sdk.verifyCachedOffline()
+        XCTAssertTrue(previous.valid)
+        XCTAssertTrue(sdk.cache.updateValidation(previous, markValidatedOnline: false))
+        XCTAssertTrue(sdk.checkEntitlement("pro").active)
+        try await seedPair(file: "valid", tokenIssuedAt: pairNow - 60)
+    }
+
+    func testDualCacheLicenseWriteFailureNeverReopensOlderFeaturesOnLaunch() async throws {
+        try await cacheBroaderPreviousDecision()
+        await reloadPair(writeFailures: [LicenseCache.Key.license])
+        XCTAssertFalse(sdk.checkEntitlement("pro").active)
+        XCTAssertTrue(sdk.stateSnapshot().activeEntitlements.isEmpty)
+        XCTAssertNil(sdk.currentTrustedLicense)
+        await reloadPair()
+        XCTAssertEqual(sdk.currentLicense()?.validation?.license.planKey, "legacy-plan")
+        XCTAssertFalse(sdk.checkEntitlement("pro").active)
+    }
+
+    func testDualCacheLicenseWriteFailureNeverReopensOlderFeaturesOnFallback() async throws {
+        try await cacheBroaderPreviousDecision()
+        sdk.cache.simulatedWriteFailures = [LicenseCache.Key.license]
+        do {
+            _ = try await sdk.validate(licenseKey: Self.fixture.licenseKey)
+            XCTFail("An unavailable decision cache should surface an error")
+        } catch {
+            XCTAssertEqual(error as? LicenseSeatError, .cacheError)
+        }
+        XCTAssertFalse(sdk.checkEntitlement("pro").active)
+        XCTAssertTrue(sdk.stateSnapshot().activeEntitlements.isEmpty)
+    }
+
+    func testDualCacheCancelledVerificationDoesNotConsumeEitherGrant() async throws {
+        try await seedPair(file: "valid", tokenIssuedAt: pairNow - 60)
+        let task = Task { @MainActor in await self.sdk.verifyCachedOffline() }
+        task.cancel()
+        let result = await task.value
+        XCTAssertFalse(result.valid)
+        XCTAssertNil(sdk.cache.getLastSeenTimestamp())
+        assertPairRetained()
+    }
+
+    /// Simulate a change between the two signed evaluations, with no sleeps
+    /// or timing dependency. The expired file samples once before the token.
+    private func duringTokenEvaluation(_ action: @escaping @MainActor () -> Void) {
+        let now = Double(pairNow)
+        var samples = 0
+        sdk.authorizationClock = AuthorizationClock(wallClock: {
+            samples += 1
+            if samples == 2 { action() }
+            return now
+        }, monotonicClock: { nil })
+    }
+
+    func testDualCacheDenialDuringEvaluationPersistsAcrossReload() async throws {
+        try await seedPair(file: "expired", tokenIssuedAt: pairNow - 60)
+        let current = try XCTUnwrap(sdk.currentLicense())
+        duringTokenEvaluation { [unowned self] in
+            XCTAssertTrue(self.sdk.recordAuthoritativeDenial(
+                code: "not_entitled", message: nil, ceiling: nil, for: current
+            ))
+        }
+        let result = await sdk.verifyCachedOffline()
+        XCTAssertFalse(result.valid)
+        XCTAssertEqual(result.code, "not_entitled")
+        assertPairRetained()
+        await reloadPair()
+        let reloaded = await sdk.verifyCachedOffline()
+        XCTAssertFalse(reloaded.valid)
+        XCTAssertEqual(reloaded.code, "not_entitled")
+        assertPairRetained()
+    }
+
+    func testDualCacheReactivationDuringEvaluationCannotRetireAnArtifact() async throws {
+        try await seedPair(file: "expired", tokenIssuedAt: pairNow - 60)
+        let current = try XCTUnwrap(sdk.currentLicense())
+        duringTokenEvaluation { [unowned self] in
+            XCTAssertTrue(self.sdk.cache.setLicense(License(
+                licenseKey: current.licenseKey, deviceId: current.deviceId, activationId: "replacement",
+                activatedAt: current.activatedAt, lastValidated: current.lastValidated
+            )))
+        }
+        let result = await sdk.verifyCachedOffline()
+        XCTAssertFalse(result.valid)
+        XCTAssertEqual(sdk.currentLicense()?.activationId, "replacement")
+        assertPairRetained()
+    }
+
+    func testDualCacheReplacementDuringEvaluationIsPreserved() async throws {
+        try await seedPair(file: "expired", tokenIssuedAt: pairNow - 60)
+        let next = try Self.machineFile("valid")
+        duringTokenEvaluation { [unowned self] in
+            XCTAssertTrue(self.sdk.cache.setMachineFile(next))
+        }
+        let result = await sdk.verifyCachedOffline()
+        XCTAssertFalse(result.valid)
+        XCTAssertTrue(sdk.currentMachineFile == next)
+        assertPairRetained()
     }
 }
 
