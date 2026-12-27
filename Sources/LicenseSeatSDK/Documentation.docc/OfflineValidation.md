@@ -4,18 +4,11 @@ Use a previously activated, device-bound license during a temporary network or s
 
 ## Overview
 
-Two offline artifacts are available. Machine files are the modern, device-bound
-format and are described under <doc:OfflineValidation#Machine-Files> below;
-signed offline tokens remain for compatibility with the legacy endpoint and
-still drive automatic fallback.
-
-After online activation, the SDK:
-
-1. Requests a signed offline token for the activated fingerprint.
-2. Resolves the token's Ed25519 public key from `/signing_keys/{keyId}`.
-3. Verifies every signed claim before replacing a cached token.
-4. Stores the activation, token, public key, and clock state in Keychain on Apple platforms.
-5. Refreshes the token periodically and re-arms refresh after launch.
+After online activation, the SDK requests a device-bound
+<doc:OfflineValidation#Machine-Files> grant. If checkout fails without an
+authoritative refusal, it can fall back to a signed legacy token when enabled.
+It resolves the signing key and verifies the grant before storing it.
+Apple platforms use Keychain for the protected cache.
 
 The server requires an active seat for the same fingerprint before it issues an offline token. A suspended, revoked, expired, not-yet-active, or deactivated license cannot obtain a new grant.
 
@@ -45,6 +38,19 @@ verification and background offline-token refresh. The signed token `exp` and
 underlying `license_expires_at` are always enforced as upper bounds.
 
 Intervals that are zero, negative, non-finite, or too large for the scheduler disable their corresponding timer safely.
+
+## First Online Validation After Launch
+
+Set ``LicenseSeatConfig/refreshOfflineGrantOnRestore`` to `true` to request
+one early signed refresh after online validation succeeds for the restored
+activation. It defaults to `false`. A local restoration alone does not
+trigger the request. An in-flight checkout or an existing signed time sample
+avoids the extra checkout. A zero refresh interval or disabled offline access
+opts out.
+
+The refresh runs in the background. Until a fresh grant has been verified
+and stored, a cold session relies on the persisted clock watermark.
+Cached issue dates and HTTP headers cannot establish a trusted time sample.
 
 ## Manual Synchronization and Verification
 

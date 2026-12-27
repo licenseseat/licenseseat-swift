@@ -71,13 +71,26 @@ extension APIClient {
         }
 
         if let body {
-            if method == "POST",
-               var dictionary = body as? [String: Any],
-               config.telemetryEnabled {
-                dictionary["telemetry"] = TelemetryPayload.collect(
-                    appVersion: config.appVersion,
-                    appBuild: config.appBuild
-                ).toDictionary()
+            if method == "POST", var dictionary = body as? [String: Any] {
+                if let version = config.softwareVersion,
+                   ["activate", "validate", "heartbeat", "machine-file", "offline-token"].contains(where: {
+                       url.path.hasSuffix("/licenses/\($0)")
+                   }) {
+                    guard (1...64).contains(version.utf8.count),
+                          version.utf8.allSatisfy({ (0x21...0x7e).contains($0) }) else {
+                        throw APIError.localFailure(
+                            code: "invalid_software_version",
+                            message: "softwareVersion must contain 1 to 64 visible ASCII characters"
+                        )
+                    }
+                    dictionary["software_version"] = version
+                }
+                if config.telemetryEnabled {
+                    dictionary["telemetry"] = TelemetryPayload.collect(
+                        appVersion: config.appVersion,
+                        appBuild: config.appBuild
+                    ).toDictionary()
+                }
                 request.httpBody = try JSONSerialization.data(withJSONObject: dictionary)
             } else {
                 request.httpBody = try JSONSerialization.data(withJSONObject: body)

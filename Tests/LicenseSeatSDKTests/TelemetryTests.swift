@@ -146,6 +146,13 @@ final class TelemetryPayloadTests: LicenseSeatTestCase {
         XCTAssertLessThanOrEqual(payload.language!.count, 3)
     }
 
+    func testLanguageFallbackPreservesThePrimaryLocaleSubtag() {
+        XCTAssertEqual(TelemetryPayload.fallbackLanguage(from: "en_US_POSIX"), "en")
+        XCTAssertEqual(TelemetryPayload.fallbackLanguage(from: "zh-Hant-TW"), "zh")
+        XCTAssertEqual(TelemetryPayload.fallbackLanguage(from: "sr_Latn-RS"), "sr")
+        XCTAssertEqual(TelemetryPayload.fallbackLanguage(from: "fil"), "fil")
+    }
+
     func testScreenResolutionFormat() {
         let payload = TelemetryPayload.collect()
         #if os(macOS) || os(iOS) || os(tvOS)

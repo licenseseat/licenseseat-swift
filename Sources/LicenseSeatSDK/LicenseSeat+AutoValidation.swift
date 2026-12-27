@@ -214,12 +214,15 @@ extension LicenseSeat {
     /// Start a single tracked offline synchronization. Repeated triggers
     /// replace older work so a stale response cannot win a cache race.
     func startOfflineAssetSync() {
+        guard !isShutDown else { return }
         offlineSyncTask?.cancel()
+        // Reserve the generation when scheduled. A caller can request a
+        // custom checkout immediately after activate() and before this
+        // task runs. That later request must win, including its TTL/grace.
+        let requestID = UUID()
+        currentOfflineSyncRequestID = requestID
         offlineSyncTask = Task { @MainActor [weak self] in
-            let operation = Task { @MainActor [weak self] in
-                await self?.syncOfflineAssets()
-            }
-            await operation.value
+            await self?.syncOfflineAssets(requestID: requestID)
         }
     }
 
@@ -238,21 +241,28 @@ extension LicenseSeat {
     /// Emits `offlineAssets:ready` (`artifact`: `"machine_file"` or
     /// `"offline_token"`) when either artifact was refreshed, and
     /// `offlineAssets:fetchError` when none was.
-    public func syncOfflineAssets() async { // swiftlint:disable:this cyclomatic_complexity
+    public func syncOfflineAssets() async {
+        guard !isShutDown, !Task.isCancelled else { return }
         guard config.offlineAuthorityEnabled else {
             stopOfflineRefresh()
             return
         }
         let requestID = UUID()
         currentOfflineSyncRequestID = requestID
+        await syncOfflineAssets(requestID: requestID)
+    }
+
+    private func syncOfflineAssets(requestID: UUID) async { // swiftlint:disable:this cyclomatic_complexity
         defer {
             if currentOfflineSyncRequestID == requestID {
                 currentOfflineSyncRequestID = nil
             }
         }
 
+        guard !isShutDown, !Task.isCancelled, config.offlineAuthorityEnabled,
+              currentOfflineSyncRequestID == requestID else { return }
         await waitForInitialization()
-        guard currentOfflineSyncRequestID == requestID else { return }
+        guard !isShutDown, !Task.isCancelled, currentOfflineSyncRequestID == requestID else { return }
 
         // Keep the identity associated with this request stable. A late
         // response from one activation must never overwrite or revoke its
@@ -288,7 +298,9 @@ extension LicenseSeat {
         }
 
         do {
+            try ensureCurrentOfflineSync(requestID, identity: requestedIdentity)
             let offlineToken = try await getOfflineToken(for: requestedLicense)
+            try ensureCurrentOfflineSync(requestID, identity: requestedIdentity)
             let kid = offlineToken.token.kid
             let verification = try await verifyOfflineTokenWithSigningKeyRecovery(offlineToken)
             try ensureCurrentOfflineSync(requestID, identity: requestedIdentity)
@@ -306,10 +318,14 @@ extension LicenseSeat {
             ])
 
         } catch {
-            guard currentOfflineSyncRequestID == requestID else { return }
-            if let apiError = error as? APIError,
-               apiError.invalidatesCachedLicense {
-                handleAuthoritativeInvalidation(apiError, expectedIdentity: requestedIdentity)
+            guard !isShutDown, !Task.isCancelled, !(error is CancellationError),
+                  currentOfflineSyncRequestID == requestID, cachedLicenseMatches(requestedIdentity) else { return }
+            if let apiError = error as? APIError {
+                if apiError.invalidatesCachedLicense {
+                    handleAuthoritativeInvalidation(apiError, expectedIdentity: requestedIdentity)
+                } else if apiError.isAuthoritativeDenial {
+                    recordThrownAuthoritativeDenial(apiError, expectedIdentity: requestedIdentity)
+                }
             }
             log("Failed to sync offline assets:", LogRedaction.describe(error))
             eventBus.emit(.offlineTokenFetchError, [
@@ -375,8 +391,8 @@ extension LicenseSeat {
             ])
             return .refreshed
         } catch {
-            guard currentOfflineSyncRequestID == requestID,
-                  !(error is CancellationError),
+            guard !isShutDown, currentOfflineSyncRequestID == requestID,
+                  cachedLicenseMatches(identity), !(error is CancellationError),
                   !Task.isCancelled else {
                 return .stop
             }
@@ -386,15 +402,17 @@ extension LicenseSeat {
                 "error": error
             ])
             if let apiError = error as? APIError,
-               apiError.invalidatesCachedLicense,
-               !Self.genericMachineFileRefusalCodes.contains(apiError.code?.lowercased() ?? "") {
-                if cachedLicenseMatches(identity) {
+               apiError.isAuthoritativeDenial || (apiError.invalidatesCachedLicense &&
+                   !Self.genericMachineFileRefusalCodes.contains(apiError.code?.lowercased() ?? "")) {
+                if apiError.isAuthoritativeDenial {
+                    recordThrownAuthoritativeDenial(apiError, expectedIdentity: identity)
+                } else {
                     handleAuthoritativeInvalidation(apiError, expectedIdentity: identity)
-                    eventBus.emit(.offlineAssetsFetchError, [
-                        "licenseKey": license.licenseKey,
-                        "error": error
-                    ])
                 }
+                eventBus.emit(.offlineAssetsFetchError, [
+                    "licenseKey": license.licenseKey,
+                    "error": error
+                ])
                 return .stop
             }
             return .failed(error)
@@ -406,7 +424,7 @@ extension LicenseSeat {
         identity: CachedLicenseIdentity
     ) throws {
         try Task.checkCancellation()
-        guard currentOfflineSyncRequestID == requestID,
+        guard !isShutDown, currentOfflineSyncRequestID == requestID,
               cachedLicenseMatches(identity) else {
             throw CancellationError()
         }
@@ -442,12 +460,53 @@ extension LicenseSeat {
         anchorSignedIssuance(offlineToken.token.iat)
     }
 
+    /// Called only after online acceptance of the cached activation. A host
+    /// can request one signed clock sample without changing validation cadence.
+    func refreshOfflineGrantAfterValidation(for identity: CachedLicenseIdentity, now: Date = Date()) {
+        let interval = config.offlineTokenRefreshInterval
+        guard !isShutDown, !Task.isCancelled, config.offlineAuthorityEnabled,
+              interval.isFinite, interval >= 1, interval <= LicenseSeatConfig.maximumScheduledInterval,
+              cachedLicenseMatches(identity), !authoritativeDenialApplies() else { return }
+
+        // Consume once, even if an explicit checkout is already running. A
+        // signed grant fetched earlier in this process already set the floor.
+        let needsSample = pendingRestoreSample == identity && !authorizationClock.hasTrustedBaseline
+        pendingRestoreSample = nil
+        guard currentOfflineSyncRequestID == nil else { return }
+        if let prior = lastStaleRefresh, prior.identity == identity,
+           now.timeIntervalSince(prior.at) < min(900, interval) { return }
+        guard needsSample || cachedGrantNeedsRefresh(at: now, interval: interval) else { return }
+        lastStaleRefresh = (identity, now)
+        startOfflineAssetSync()
+    }
+
+    /// Cached dates only schedule ordinary renewals. They never anchor time.
+    private func cachedGrantNeedsRefresh(at now: Date, interval: TimeInterval) -> Bool {
+        let issued: Date
+        let expires: Date
+        if let file = cache.getMachineFile() {
+            issued = file.issuedAt ?? .distantPast
+            expires = file.expiresAt ?? issued.addingTimeInterval(TimeInterval(file.ttl))
+        } else if config.legacyOfflineTokensEnabled, let token = cache.getOfflineToken()?.token {
+            issued = Date(timeIntervalSince1970: TimeInterval(token.iat))
+            expires = Date(timeIntervalSince1970: TimeInterval(token.exp))
+        } else {
+            // Initial acquisition belongs to the activation's own sync.
+            return false
+        }
+
+        let localLimit = config.maxOfflineDays > 0 ? TimeInterval(config.maxOfflineDays) * 86_400 : .infinity
+        let lifetime = min(expires.timeIntervalSince(issued), localLimit)
+        let threshold = min(interval, 86_400, max(1, lifetime / 3))
+        return issued > now || now.timeIntervalSince(issued) >= threshold
+    }
+
     /// Schedule periodic offline refresh
     func scheduleOfflineRefresh() {
         stopOfflineRefresh()
 
         let interval = config.offlineTokenRefreshInterval
-        guard config.offlineAuthorityEnabled,
+        guard !isShutDown, config.offlineAuthorityEnabled,
               interval.isFinite,
               interval >= 1,
               interval <= LicenseSeatConfig.maximumScheduledInterval else {

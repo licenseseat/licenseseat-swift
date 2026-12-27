@@ -701,7 +701,9 @@ final class LicenseSeatSDKTests: LicenseSeatTestCase {
                     try JSONSerialization.data(withJSONObject: payload)
                 )
             }
-            if url.path.contains("/offline-token") {
+            // Only the explicit validation concerns the missing license.
+            // Both offline routes serve the active one.
+            if !url.path.hasSuffix("/validate") {
                 let payload = [
                     "error": ["code": "forbidden", "message": "Offline scope unavailable"]
                 ]
@@ -732,6 +734,9 @@ final class LicenseSeatSDKTests: LicenseSeatTestCase {
             XCTAssertEqual(error.code, "license_not_found")
         }
 
+        // Observe the unrelated validation and the activation's automatic
+        // offline checkout before asserting the final session state.
+        await sdk.offlineSyncTask?.value
         XCTAssertEqual(sdk.currentLicense()?.licenseKey, currentKey)
         if case .active = sdk.getStatus() {
             // The request did not concern the cached activation.
@@ -1208,6 +1213,17 @@ final class LicenseSeatSDKTests: LicenseSeatTestCase {
     }
 
     func testLateDeactivationSuccessCannotClearReplacementActivation() async throws {
+        try await assertLateDeactivationPreservesReplacement(status: 200, body: makeDeactivationResponse())
+    }
+
+    func testLateMissingActivationCannotClearReplacementActivation() async throws {
+        try await assertLateDeactivationPreservesReplacement(
+            status: 404,
+            body: ["error": ["code": "activation_not_found", "message": "Activation not found."]]
+        )
+    }
+
+    private func assertLateDeactivationPreservesReplacement(status: Int, body: [String: Any]) async throws {
         guard let sdk else { return XCTFail("SDK was not initialized") }
         await sdk.waitForInitialization()
         XCTAssertTrue(sdk.cache.setLicense(License(
@@ -1218,38 +1234,111 @@ final class LicenseSeatSDKTests: LicenseSeatTestCase {
             lastValidated: Date()
         )))
         let requestStarted = expectation(description: "deactivation request started")
-        // Background work (network-monitor-triggered offline refresh) may reach the
-        // mock too; only the first arrival is the signal.
-        requestStarted.assertForOverFulfill = false
+        let responseData = try JSONSerialization.data(withJSONObject: body)
         let releaseResponse = DispatchSemaphore(value: 0)
         MockURLProtocol.requestHandler = { request in
+            guard let url = request.url, url.path.hasSuffix("/licenses/deactivate") else {
+                throw URLError(.notConnectedToInternet)
+            }
             requestStarted.fulfill()
             _ = releaseResponse.wait(timeout: .now() + 2)
             return (
                 HTTPURLResponse(
-                    url: request.url!,
-                    statusCode: 200,
+                    url: url,
+                    statusCode: status,
                     httpVersion: nil,
                     headerFields: nil
                 )!,
-                try JSONSerialization.data(withJSONObject: self.makeDeactivationResponse())
+                responseData
             )
         }
 
         let deactivationTask = Task { try await sdk.deactivate() }
         await assertFulfillment(of: [requestStarted], timeout: 2)
-        XCTAssertTrue(sdk.cache.setLicense(License(
+        let replacement = try cacheValidOfflineGrant(
+            on: sdk,
             licenseKey: "SHARED-LICENSE",
-            deviceId: "test-device",
-            activationId: "replacement-activation",
-            activatedAt: Date(),
-            lastValidated: Date()
-        )))
+            activationId: "replacement-activation"
+        )
         releaseResponse.signal()
         try await deactivationTask.value
 
         XCTAssertEqual(sdk.currentLicense()?.licenseKey, "SHARED-LICENSE")
         XCTAssertEqual(sdk.currentLicense()?.activationId, "replacement-activation")
+        XCTAssertEqual(sdk.cache.getOfflineToken(), replacement.offlineToken)
+    }
+
+    func testRouteAndAccountFailuresDoNotReleaseTheLocalActivation() async throws {
+        let client = try XCTUnwrap(sdk)
+        await client.waitForInitialization()
+        XCTAssertTrue(client.cache.setLicense(License(
+            licenseKey: "PRESERVED-LICENSE", deviceId: "test-device", activationId: "act-12345-uuid",
+            activatedAt: Date(), lastValidated: Date()
+        )))
+        for (status, code, message) in [
+            (404, "tenant_not_found", "Activation not found."),
+            (404, "license_not_found", "License not found."),
+            (404, "not_found", "Activation not found"),
+            (404, "NOT_FOUND", "Activation not found."),
+            (410, "not_found", "Activation not found."),
+            (410, "gone", "Route retired")
+        ] {
+            MockURLProtocol.requestHandler = { request in
+                let payload = ["error": ["code": code, "message": message]]
+                return (
+                    HTTPURLResponse(url: request.url!, statusCode: status,
+                                    httpVersion: nil, headerFields: nil)!,
+                    try JSONSerialization.data(withJSONObject: payload)
+                )
+            }
+            do {
+                try await client.deactivate()
+                XCTFail("Unrelated lookup errors must keep the activation")
+            } catch let error as APIError {
+                XCTAssertEqual(error.code, code)
+            }
+            XCTAssertEqual(client.currentLicense()?.licenseKey, "PRESERVED-LICENSE")
+        }
+    }
+
+    func testConflictingDeactivationErrorsKeepTheCurrentGrant() async throws {
+        let client = try XCTUnwrap(sdk)
+        await client.waitForInitialization()
+        let missing = ["code": "activation_not_found", "message": "Activation not found."]
+        let legacy = ["code": "not_found", "message": "Activation not found."]
+        let unrelated = ["code": "product_not_found", "message": "Product not found."]
+        var contradictorySuccess = makeDeactivationResponse()
+        contradictorySuccess["activation_id"] = "cached-activation"
+        contradictorySuccess["error"] = unrelated
+        let cases: [(Int, [String: Any])] = [
+            (200, contradictorySuccess),
+            (404, ["error": missing, "code": "product_not_found"]),
+            (404, ["error": legacy, "message": "Product not found."]),
+            (404, ["error": missing, "errors": [unrelated]]),
+            (404, ["errors": [missing, unrelated]]),
+            (410, ["error": missing, "errors": [unrelated]]),
+            (422, ["error": ["code": "revoked"], "code": "product_not_found"])
+        ]
+        for (index, item) in cases.enumerated() {
+            let (status, body) = item
+            let data = try JSONSerialization.data(withJSONObject: body)
+            let grant = try cacheValidOfflineGrant(on: client, licenseKey: "PRESERVED-LICENSE")
+            MockURLProtocol.requestHandler = { request in
+                guard let url = request.url, url.path.hasSuffix("/licenses/deactivate") else {
+                    throw URLError(.notConnectedToInternet)
+                }
+                return (HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!, data)
+            }
+            do {
+                try await client.deactivate()
+                XCTFail("Conflicting receipt \(index) must not complete deactivation")
+            } catch let error as APIError {
+                XCTAssertEqual(error.status, status)
+                XCTAssertNil(error.code)
+            }
+            XCTAssertEqual(client.currentLicense()?.activationId, "cached-activation")
+            XCTAssertEqual(client.cache.getOfflineToken(), grant.offlineToken)
+        }
     }
 
     func testUnrelatedNotFoundDoesNotMasqueradeAsSuccessfulDeactivation() async throws {
@@ -1284,6 +1373,36 @@ final class LicenseSeatSDKTests: LicenseSeatTestCase {
             XCTAssertEqual(error.code, "product_not_found")
         }
         XCTAssertEqual(sdk.currentLicense()?.licenseKey, "PRESERVED-LICENSE")
+    }
+
+    func testServerNotFoundForAGoneActivationCompletesDeactivation() async throws {
+        guard let sdk else { return XCTFail("SDK was not initialized") }
+        await sdk.waitForInitialization()
+        XCTAssertTrue(sdk.cache.setLicense(License(
+            licenseKey: "GONE-LICENSE",
+            deviceId: "test-device",
+            activationId: "act-12345-uuid",
+            activatedAt: Date(),
+            lastValidated: Date()
+        )))
+        // Older servers identified a missing activation with this exact pair.
+        MockURLProtocol.requestHandler = { request in
+            let payload = [
+                "error": ["code": "not_found", "message": "Activation not found."]
+            ]
+            return (
+                HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: 404,
+                    httpVersion: nil,
+                    headerFields: nil
+                )!,
+                try JSONSerialization.data(withJSONObject: payload)
+            )
+        }
+
+        try await sdk.deactivate()
+        XCTAssertNil(sdk.currentLicense())
     }
 
     func testGenericNotFoundDoesNotMasqueradeAsSuccessfulDeactivation() async throws {

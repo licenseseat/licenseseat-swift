@@ -24,9 +24,42 @@ extension LicenseSeat {
             envelopeKeyId: envelopeKeyId,
             context: context
         )
-        try validateMachineLifetimeClaims(payload, context: context)
+        do {
+            try validateMachineLifetimeClaims(payload, context: context)
+        } catch var failure as MachineFileVerificationFailure where failure.code == "token_expired" {
+            // A 0.5.x cache can also hold a newer signed legacy token. Expiry
+            // never authorizes this file. Only a file bound to this activation
+            // whose *sole* time failure is its artifact lifetime can supply an
+            // issuance for comparison. Preserve the original public refusal.
+            if canCompareExpiredFile(payload, context: context) {
+                failure.expiredFileIssuance = payload.iat
+            }
+            throw failure
+        }
         try validateMachineOfflinePolicy(payload, context: context)
         try validateIncludedMachineLicense(payload, context: context)
+    }
+
+    private func canCompareExpiredFile(
+        _ payload: MachineFilePayload,
+        context: MachineFileVerificationContext
+    ) -> Bool {
+        let now = Int(context.now.timeIntervalSince1970)
+        guard context.activationId != nil,
+              payload.licenseExpiresAt.map({ now < $0 }) ?? true else { return false }
+        do {
+            try validateIncludedMachineLicense(payload, context: context)
+            try validateMaximumOfflineAge(
+                issuedAt: payload.iat,
+                nowUnix: now,
+                clockSkewSeconds: offlineClockSkewSeconds(nowUnix: now)
+            )
+            // Do not advance the rollback watermark for a rejected file.
+            // A replacement token must independently pass that check.
+            return true
+        } catch {
+            return false
+        }
     }
 
     // MARK: - Identity

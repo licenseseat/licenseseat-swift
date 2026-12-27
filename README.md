@@ -85,7 +85,7 @@ Add LicenseSeat to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/licenseseat/licenseseat-swift.git", from: "0.6.0")
+    .package(url: "https://github.com/licenseseat/licenseseat-swift.git", from: "0.7.0")
 ]
 ```
 
@@ -100,6 +100,12 @@ Then add the dependency to your target:
 )
 ```
 
+LicenseSeat accepts Swift Crypto `3.15.1..<6.0.0`. SwiftPM can keep a compatible
+3.x pin on older toolchains. The [MCP Swift SDK 1.0.0](https://github.com/modelcontextprotocol/swift-sdk/blob/1.0.0/Package.swift)
+requires Swift tools 6.2.3 and Swift Crypto `4.0.0..<6.0.0`. When adding MCP to an
+app pinned to 3.x, let SwiftPM resolve the app's dependencies again and review
+the updated `Package.resolved`.
+
 ### Xcode
 
 1. Open your project in Xcode
@@ -113,44 +119,49 @@ Then add the dependency to your target:
 
 ### 1. Configure the SDK
 
-Configure LicenseSeat once at app launch. The `productSlug` is required for all license operations:
+Configure the shared store once on the main actor. Use the product's
+publishable key and slug. At launch, try to restore the saved activation
+before prompting for a key.
 
 ```swift
 import LicenseSeat
 
-// In your app's initialization (e.g., @main App.init or AppDelegate)
-LicenseSeatStore.shared.configure(
-    apiKey: "YOUR_API_KEY",
-    productSlug: "your-product-slug"
-)
+@MainActor
+func restoreAtLaunch(publishableKey: String, productSlug: String) async -> Bool {
+    let store = LicenseSeatStore.shared
+    store.configure(apiKey: publishableKey, productSlug: productSlug)
+    guard let sdk = store.seat else { return false }
+    let result = await sdk.restoreLicense()
+    return result.restored && sdk.currentTrustedLicense != nil
+}
 ```
 
-Offline authority is enabled by default: after the SDK downloads a signed grant, that grant keeps
-the app licensed while the backend is unreachable, until the grant's own signed expiry. Set
-`maxOfflineDays` for a shorter host-side cap, or `offlineFallbackEnabled = false` to require an
-online decision for every validation.
+A failed restore can mean protected storage is unavailable or validation
+needs a connection. Check `result.error` and `result.status` before asking
+for a new key. Keep the saved activation available for retry.
+
+Offline authorization is enabled by default. A valid cached grant can cover
+a network outage while its time limits and the license terms allow. Use
+`maxOfflineDays` for an additional age cap or `offlineFallbackEnabled = false`
+to require online validation.
 
 ### 2. Activate a License
 
-When a user enters their license key:
+Activate once when the user enters their license key. Keep keys, device
+identifiers and raw error responses out of logs.
 
 ```swift
-do {
-    let license = try await LicenseSeatStore.shared.activate("USER-LICENSE-KEY")
-    print("Activated: \(license.licenseKey)")
-    print("Device ID: \(license.deviceId)")
-    print("Activation ID: \(license.activationId)")
-} catch {
-    // One classification over every error type the SDK throws
-    // (APIError, LicenseSeatError, URLError, CancellationError, ...).
-    let failure = LicenseSeatFailure(error)
-    switch failure.category {
-    case .invalidLicenseKey, .seatLimitReached, .licenseNotUsable:
-        showActivationError(failure.userMessage, failure.recoverySuggestion)
-    case _ where failure.isRetryable:
-        showRetryBanner(failure.userMessage)
-    default:
-        showActivationError(failure.userMessage, failure.recoverySuggestion)
+@MainActor
+func activate(_ licenseKey: String) async -> Bool {
+    let store = LicenseSeatStore.shared
+    do {
+        try await store.activate(licenseKey)
+        return store.seat?.currentTrustedLicense != nil
+    } catch {
+        let failure = LicenseSeatFailure(error)
+        print(failure.userMessage)
+        if failure.isRetryable { print("Try again later.") }
+        return false
     }
 }
 ```
@@ -162,76 +173,102 @@ types, so existing `catch let error as APIError` ladders keep working.
 
 ### 3. Check License Status
 
+Status can reflect a previous launch. Use `currentTrustedLicense` for
+access at the point of use. `isLicenseStateTrusted` can also be true for
+a verified denial.
+
 ```swift
-switch LicenseSeatStore.shared.status {
-case .active(let details):
-    print("Licensed! Device: \(details.device)")
-case .offlineValid(let details):
-    print("Valid offline until next sync")
-case .inactive(let message):
-    print("No license activated: \(message)")
-case .invalid(let message):
-    print("Invalid: \(message)")
-case .pending(let message):
-    print("Validating: \(message)")
-case .offlineInvalid(let message):
-    print("Offline validation failed: \(message)")
+@MainActor
+func statusLabel() -> String {
+    let store = LicenseSeatStore.shared
+    switch store.status {
+    case .active, .offlineValid:
+        return store.seat?.currentTrustedLicense == nil ? "Needs verification" : "Verified"
+    case .inactive: return "No active license"
+    case .invalid: return "License invalid"
+    case .pending: return "Waiting for verification"
+    case .offlineInvalid: return "Offline verification failed"
+    }
 }
 ```
 
 ### 4. Deactivate
 
 ```swift
-try await LicenseSeatStore.shared.deactivate()
+@MainActor
+func releaseSeat() async throws {
+    try await LicenseSeatStore.shared.deactivate()
+}
 ```
+
+If the seat was already released, HTTP 404 with `activation_not_found` completes
+deactivation. Older servers may use the generic code `not_found`. The SDK accepts
+that code only with the exact message “Activation not found.” An unrelated 404
+or a response with conflicting errors leaves the local activation intact.
+A delayed response cannot remove a newer activation.
 
 ---
 
 ## SwiftUI Integration
 
-LicenseSeat provides property wrappers for reactive SwiftUI apps:
+Use the wrappers to drive the UI and check access again when a feature
+runs. This example uses SwiftUI's `task` modifier (iOS 15 or macOS 12).
 
 ```swift
 import SwiftUI
 import LicenseSeat
 
 @main
+@MainActor
 struct MyApp: App {
     init() {
         LicenseSeatStore.shared.configure(
-            apiKey: ProcessInfo.processInfo.environment["LICENSESEAT_API_KEY"] ?? "",
+            apiKey: "YOUR_PUBLISHABLE_KEY",
             productSlug: "my-app"
         )
     }
 
     var body: some Scene {
-        WindowGroup {
-            ContentView()
-        }
+        WindowGroup { ContentView() }
     }
 }
 
+@MainActor
 struct ContentView: View {
-    @LicenseState private var status           // Auto-updates on license changes
-    @EntitlementState("pro") private var hasPro // Feature flag
+    @LicenseState private var status
+    @EntitlementState("pro") private var hasPro
+    @State private var restoring = true
 
     var body: some View {
-        switch status {
-        case .active, .offlineValid:
-            MainAppView()
-                .environment(\.proEnabled, hasPro)
-        case .inactive:
-            ActivationView()
-        case .invalid(let message):
-            ErrorView(message: message)
-        case .pending:
-            ProgressView("Validating...")
-        case .offlineInvalid:
-            ExpiredView()
+        Group {
+            if restoring {
+                ProgressView("Checking license…")
+            } else {
+                switch status {
+                case .active, .offlineValid:
+                    if let license = LicenseSeatStore.shared.seat?.currentTrustedLicense {
+                        let pro = hasPro && license.activeEntitlements.contains { $0.key == "pro" }
+                        Text(pro ? "Pro" : "Standard")
+                    } else {
+                        Text("License needs verification.")
+                    }
+                case .inactive:
+                    ActivationView()
+                case .invalid:
+                    Text("This license is unavailable.")
+                case .pending, .offlineInvalid:
+                    Text("Check your connection and unlock storage, then retry.")
+                }
+            }
+        }
+        .task {
+            _ = await LicenseSeatStore.shared.seat?.restoreLicense()
+            restoring = false
         }
     }
 }
 
+@MainActor
 struct ActivationView: View {
     @State private var licenseKey = ""
     @State private var isLoading = false
@@ -239,7 +276,7 @@ struct ActivationView: View {
 
     var body: some View {
         Form {
-            TextField("License Key", text: $licenseKey)
+            SecureField("License Key", text: $licenseKey)
 
             Button("Activate") {
                 Task {
@@ -247,10 +284,9 @@ struct ActivationView: View {
                     defer { isLoading = false }
                     do {
                         try await LicenseSeatStore.shared.activate(licenseKey)
-                    } catch let apiError as APIError {
-                        self.error = apiError.message
+                        licenseKey = ""
                     } catch {
-                        self.error = error.localizedDescription
+                        self.error = LicenseSeatFailure(error).userMessage
                     }
                 }
             }
@@ -274,36 +310,34 @@ Use Combine publishers for reactive updates in traditional UI frameworks:
 import LicenseSeat
 import Combine
 
-class LicenseManager: ObservableObject {
-    @Published var isLicensed = false
-    @Published var hasProFeatures = false
+@MainActor
+final class LicenseManager: ObservableObject {
+    @Published private(set) var isLicensed = false
+    @Published private(set) var hasProFeatures = false
 
     private var cancellables = Set<AnyCancellable>()
 
     init() {
-        LicenseSeatStore.shared.configure(
-            apiKey: "YOUR_API_KEY",
-            productSlug: "your-product"
-        )
+        let store = LicenseSeatStore.shared
+        store.configure(apiKey: "YOUR_PUBLISHABLE_KEY", productSlug: "your-product")
 
-        // React to license status changes
-        LicenseSeatStore.shared.$status
+        store.$status
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] status in
-                switch status {
-                case .active, .offlineValid:
-                    self?.isLicensed = true
-                default:
-                    self?.isLicensed = false
-                }
-            }
+            .sink { [weak self] _ in self?.refreshUI() }
             .store(in: &cancellables)
 
-        // Monitor specific entitlements
-        LicenseSeatStore.shared.entitlementPublisher(for: "pro-features")
-            .map { $0.active }
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$hasProFeatures)
+        Task { [weak self] in
+            _ = await store.seat?.restoreLicense()
+            self?.refreshUI()
+        }
+    }
+
+    private func refreshUI() {
+        let store = LicenseSeatStore.shared
+        let current = store.seat?.currentTrustedLicense
+        isLicensed = current != nil
+        hasProFeatures = store.entitlement("pro").active
+            && current?.activeEntitlements.contains { $0.key == "pro" } == true
     }
 
     func activate(_ key: String) async throws {
@@ -322,89 +356,62 @@ class LicenseManager: ObservableObject {
 
 ### Custom Configuration
 
-For full control, create an instance with custom configuration:
+For direct access, create one client and use it throughout your app.
+This is an alternative to configuring the shared store. If you already
+configured the store, use `LicenseSeatStore.shared.seat`.
 
 ```swift
-let config = LicenseSeatConfig(
-    apiBaseUrl: "https://licenseseat.com/api/v1",  // v1 API endpoint
-    apiKey: "YOUR_API_KEY",
-    productSlug: "your-product",                   // Required for all operations
-    storagePrefix: "myapp_",
-    autoValidateInterval: 3600,                    // Re-validate every hour
-    maxRetries: 3,
-    retryDelay: 1,
-    offlineFallbackMode: .networkOnly,             // Offline fallback strategy
-    maxOfflineDays: 7,                             // Cap grants at 7 days
-    maxClockSkewMs: 300000,                        // 5-minute clock tolerance
-    debug: true
-)
-
-let licenseSeat = LicenseSeat(config: config)
-
-// Use instance methods
-let license = try await licenseSeat.activate(
-    licenseKey: "USER-KEY",
-    options: ActivationOptions(
-        deviceId: "custom-device-id",
-        deviceName: "User's MacBook Pro",
-        metadata: ["version": "2.0.0", "environment": "production"]
+@MainActor
+func makeClient(publishableKey: String, appVersion: String) -> LicenseSeat {
+    let config = LicenseSeatConfig(
+        apiKey: publishableKey,
+        productSlug: "your-product",
+        storagePrefix: "myapp_",
+        autoValidateInterval: 3600,
+        maxRetries: 3,
+        retryDelay: 1,
+        telemetryEnabled: false,
+        softwareVersion: appVersion,
+        offlineFallbackMode: .networkOnly,
+        maxOfflineDays: 7,
+        maxClockSkewMs: 300000
     )
-)
-
-// Access activation details
-print("License Key: \(license.licenseKey)")
-print("Device ID: \(license.deviceId)")
-print("Activation ID: \(license.activationId)")
-print("Activated At: \(license.activatedAt)")
+    return LicenseSeat(config: config)
+}
 ```
 
 ### Manual Validation
 
+Use the saved key for the current activation. A completed request can
+still carry a denial. Check `valid` before using the response.
+
 ```swift
-let result = try await licenseSeat.validate(licenseKey: license.licenseKey)
-
-if result.valid {
-    print("License is valid")
-    print("Plan: \(result.license.planKey)")
-    print("Status: \(result.license.status)")
-
-    // Check entitlements from validation
-    for entitlement in result.license.activeEntitlements {
-        print("Entitlement: \(entitlement.key)")
-        if let expiresAt = entitlement.expiresAt {
-            print("  Expires: \(expiresAt)")
-        }
-    }
-} else {
-    print("License invalid: \(result.code ?? "unknown")")
-    print("Message: \(result.message ?? "")")
+@MainActor
+func validateCurrentLicense(using sdk: LicenseSeat) async throws -> Bool {
+    guard let license = sdk.currentLicense() else { return false }
+    let result = try await sdk.validate(licenseKey: license.licenseKey)
+    return result.valid && sdk.currentTrustedLicense != nil
 }
 ```
 
 ### Restoring and Inspecting State
 
 ```swift
-// Re-establish the cached activation at launch (online, with the configured
-// offline fallback). Never throws; failures land in `result.error`.
-let restore = await licenseSeat.restoreLicense()
-if restore.restored { unlockApp() }
-
-// One consistent, typed view of everything the SDK knows right now.
-let snapshot = licenseSeat.stateSnapshot()
-snapshot.status              // same as getStatus()
-snapshot.trustedSource       // .onlineResponse / .signedOfflineArtifact / .failClosedDenial / nil
-snapshot.activeEntitlements  // unexpired, and only when the status grants access
-
-// Persisted state from a previous launch is reported by getStatus() but is
-// not *trusted* until this process re-establishes it.
-licenseSeat.isLicenseStateTrusted
-licenseSeat.currentTrustedLicense        // LicenseResponse established by this process
-licenseSeat.currentTrustedLicenseSource
-
-// The last heartbeat and health-check outcomes in this process.
-licenseSeat.lastHeartbeatResponse; licenseSeat.lastHeartbeatError
-licenseSeat.lastHealthResponse; licenseSeat.lastHealthError
+@MainActor
+func restore(using sdk: LicenseSeat) async -> Bool {
+    let result = await sdk.restoreLicense()
+    let snapshot = sdk.stateSnapshot()
+    guard !snapshot.licenseStorageUnavailable else { return false }
+    return result.restored && sdk.currentTrustedLicense != nil
+}
 ```
+
+A verified local grant can complete restoration before online validation.
+`stateSnapshot()` includes the display status, persisted activation and the
+source of the decision (`onlineResponse`, `signedOfflineArtifact`,
+`failClosedDenial` or `nil`). For diagnostics use `lastHeartbeatResponse`,
+`lastHeartbeatError`, `lastHealthResponse` and `lastHealthError` without
+logging their raw contents.
 
 ---
 
@@ -425,11 +432,13 @@ licenseSeat.lastHealthResponse; licenseSeat.lastHealthError
 | `retryDelay`                | `TimeInterval`        | `1`                                | Base retry delay (exponential backoff)   |
 | `offlineFallbackMode`       | `OfflineFallbackMode` | `.networkOnly`                     | Offline fallback strategy                |
 | `offlineTokenRefreshInterval` | `TimeInterval`      | `259200` (72 hours)                | Offline artifact refresh interval (machine file first, then legacy token) |
+| `refreshOfflineGrantOnRestore` | `Bool`             | `false`                           | Attempt a signed refresh on the first successful online validation of the startup activation |
 | `legacyOfflineTokensEnabled` | `Bool`               | `true`                             | Keep the legacy offline token as a fallback when no machine file can be issued or verified (`false` = machine files only, the Rust default) |
 | `offlineFallbackEnabled`    | `Bool`                | `true`                             | Whether a cached signed grant may authorize the app while offline |
 | `maxOfflineDays`            | `Int`                 | `0`                                | Additional host-side signed-grant age cap; `0` adds no cap (the grant's own expiry governs), enabled values are `1...36,600` |
 | `maxClockSkewMs`            | `TimeInterval`        | `300000` (5 min)                   | Clock tamper tolerance                   |
 | `telemetryEnabled`          | `Bool`                | `true`                             | Send device telemetry with supported licensing POST requests |
+| `softwareVersion`           | `String?`             | `nil`                              | Explicit version for plan checks, independent of telemetry |
 | `appVersion`                | `String?`             | `nil`                              | Telemetry app version; `nil` reads `CFBundleShortVersionString` |
 | `appBuild`                  | `String?`             | `nil`                              | Telemetry app build; `nil` reads `CFBundleVersion`       |
 | `debug`                     | `Bool`                | `false`                            | Enable debug logging                     |
@@ -437,6 +446,9 @@ licenseSeat.lastHealthResponse; licenseSeat.lastHealthError
 ### Environment-Based Configuration
 
 ```swift
+import Foundation
+
+@MainActor
 struct AppConfiguration {
     static func configureLicenseSeat() {
         let apiKey = ProcessInfo.processInfo.environment["LICENSESEAT_API_KEY"] ?? ""
@@ -447,7 +459,6 @@ struct AppConfiguration {
             apiKey: apiKey,
             productSlug: productSlug
         ) { config in
-            config.debug = true
             config.autoValidateInterval = 60 // Frequent validation in debug
         }
         #else
@@ -468,45 +479,33 @@ struct AppConfiguration {
 
 ## Entitlements
 
-Check feature access based on license entitlements:
+Check the current decision and the entitlement at the point of use.
+A saved entitlement alone can describe a previous launch.
 
 ```swift
-let status = LicenseSeatStore.shared.entitlement("premium-features")
-
-switch status.reason {
-case nil where status.active:
-    enablePremiumFeatures()
-case .expired:
-    showRenewalPrompt(expiresAt: status.expiresAt)
-case .notFound:
-    showUpgradePrompt()
-case .noLicense:
-    showActivationPrompt()
-default:
-    disablePremiumFeatures()
-}
-
-// Access entitlement details
-if let entitlement = status.entitlement {
-    print("Entitlement key: \(entitlement.key)")
-    if let metadata = entitlement.metadata {
-        print("Metadata: \(metadata)")
-    }
+@MainActor
+func canUse(_ key: String) -> Bool {
+    let store = LicenseSeatStore.shared
+    guard let license = store.seat?.currentTrustedLicense else { return false }
+    return store.entitlement(key).active
+        && license.activeEntitlements.contains { $0.key == key }
 }
 ```
 
 ### Reactive Entitlement Monitoring
 
+Keep the returned subscription alive. Use the `canUse` helper above to
+recheck access when the UI refreshes.
+
 ```swift
-LicenseSeatStore.shared.entitlementPublisher(for: "api-access")
-    .receive(on: DispatchQueue.main)
-    .sink { status in
-        apiAccessEnabled = status.active
-        if let expiresAt = status.expiresAt {
-            scheduleExpirationWarning(at: expiresAt)
-        }
-    }
-    .store(in: &cancellables)
+import Combine
+
+@MainActor
+func observeAccess(_ update: @escaping (Bool) -> Void) -> AnyCancellable {
+    LicenseSeatStore.shared.entitlementPublisher(for: "api-access")
+        .receive(on: DispatchQueue.main)
+        .sink { _ in update(canUse("api-access")) }
+}
 ```
 
 ---
@@ -528,8 +527,8 @@ LicenseSeatStore.shared.configure(
 
 Offline authority is enabled by default, matching the Rust SDK. `maxOfflineDays`
 is an *additional* host-side age cap measured from the signed `iat` claim: the
-default `0` applies no extra cap, so the grant's own `exp`, the license expiry
-claim, and the clock-rollback watermark govern how long a cached grant lasts.
+default `0` applies no extra cap, so the grant's signed window, the license
+expiry and the clock-rollback watermark govern how long a cached grant lasts.
 Set it to an explicit value in `1...36,600` to expire grants sooner than the
 server does.
 
@@ -556,18 +555,73 @@ default), it falls back to the legacy **offline token**. An authoritative
 license decision from either endpoint (revoked, expired, suspended, device
 not activated, …) invalidates the cached license instead of falling back.
 
-`verifyCachedOffline()` and launch-time verification use the same order: the
-cached machine file, bound to the cached activation's license key,
-fingerprint, and activation id, then (when enabled) the cached legacy token.
-`offlineAssets:ready` (with `artifact: "machine_file"` or `"offline_token"`)
-and `offlineAssets:fetchError` report the outcome of a refresh.
+`verifyCachedOffline()` and launch-time verification normally try the cached
+machine file first, then the legacy token when enabled. The file must match
+the cached activation ID, license key, product and fingerprint. The token
+binds the same license, product and fingerprint.
+
+An upgrade from 0.5.x can leave both artifacts on the device. When both can
+be verified locally, the SDK keeps the grant with the later signed issue
+time. A tie favors the machine file. Each grant keeps its own deadline and
+features. A newer valid token can replace a file whose **artifact lifetime**
+alone has elapsed. The expired file still fails `verifyMachineFile()`.
+License refusals, clock checks, `maxOfflineDays` and the offline opt-outs
+still apply. If the device cannot save the decision, restore access to
+local storage and retry validation.
+
+Activation schedules the first grant in the background. Listen for
+`offlineAssets:ready` or `offlineAssets:fetchError` before activation if you
+need refresh notifications. The ready payload names the artifact as
+`machine_file` or `offline_token`. Awaiting `syncOfflineAssets()` returns no
+result. A failed refresh can leave an older grant in place.
+
+For a specific machine-file lifetime, use the same local activation and
+await checkout. An explicit checkout emits `machineFile:ready` on success
+and takes precedence over an earlier queued refresh. A verified file can
+be returned without being cached when the requested license or device does
+not match a local activation.
+
+```swift
+import LicenseSeat
+
+@MainActor
+func prepareOfflineAccess(using sdk: LicenseSeat) async throws -> Bool {
+    guard let license = sdk.currentLicense() else { return false }
+    try await sdk.checkoutMachineFile(
+        licenseKey: license.licenseKey,
+        options: MachineFileCheckoutOptions(ttlDays: 5, gracePeriodDays: 2)
+    )
+    let result = await sdk.verifyCachedOffline()
+    return result.valid
+}
+```
+
+**Check restart separately.** A ready event describes the current refresh.
+On a storage error, handle the failed checkout or refresh and check the
+cached grant again. To test a disconnected launch, quit, disconnect, then
+reopen with the same app, storage prefix and device identity. Once storage
+is accessible, call `await sdk.verifyCachedOffline()` and check `result.valid`.
+On failure, inspect `result.code`. A successful result exposes
+`result.license.activeEntitlements`. The license expiry can be absent while
+the offline grant still has a deadline. While connected, this method can
+fetch a signing key, which can hide a missing key after restart.
+
+The server can shorten the requested lifetime. Signed grace can extend the
+machine-file window only. License expiry and the local age cap still apply.
+A perpetual license also needs a fresh grant once its signed offline window
+ends. Machine files and legacy tokens carry entitlement keys and expiries.
+Version bounds are evaluated by the server when the client supplies
+`softwareVersion`.
 
 ### Offline Token Structure
 
-The SDK fetches and caches offline tokens for cryptographic verification. The token structure includes:
+The legacy `OfflineTokenResponse` contains a token, signature and canonical
+payload. Its nested types expose fields including these:
 
 ```swift
-// Offline token payload fields
+import LicenseSeat
+
+// Selected OfflineTokenResponse.TokenPayload fields
 struct TokenPayload {
     let schemaVersion: Int      // Token schema version
     let licenseKey: String      // Associated license key
@@ -581,22 +635,22 @@ struct TokenPayload {
     let nbf: Int                // Not before (Unix timestamp)
     let licenseExpiresAt: Int?  // License expiration (if applicable)
     let kid: String             // Signing key ID
-    let entitlements: [...]     // Active entitlements
-    let metadata: [...]?        // Custom metadata
+    let entitlements: [OfflineTokenResponse.TokenEntitlement]
+    let metadata: [String: AnyCodable]?
 }
 
 // Signature block for Ed25519 verification
 struct Signature {
     let algorithm: String       // "Ed25519"
     let keyId: String           // Key ID for lookup
-    let value: String           // Base64URL-encoded signature
+    let value: String           // Rails returns canonical padded Base64
 }
 ```
 
 The SDK verifies offline tokens by:
 1. Requiring the Ed25519 algorithm and matching signature/token key IDs
 2. Reconstructing the token and requiring it to match the signed canonical payload
-3. Verifying the Ed25519 signature with `/signing_keys/{keyId}`
+3. Verifying the Ed25519 signature with the matching signing key
 4. Binding the signed license, product, and fingerprint to the protected cached activation
 5. Checking schema, `iat`, `exp`, `nbf`, underlying license expiry, and the optional `maxOfflineDays` cap against signed `iat`
 6. Detecting local clock rollback with `maxClockSkewMs` tolerance
@@ -615,7 +669,17 @@ and trailing data. SDK-owned sessions cancel response streams once they exceed
 caller-owned `URLSession` retain responsibility for incremental transfer limits
 and pre-redirect policy; final response acceptance is still size- and URL-bound.
 
-On Apple platforms the activation, offline token, signing keys, rollback timestamp, and default app-scoped installation identifier are stored in Keychain with `AfterFirstUnlockThisDeviceOnly`. Existing 0.4.x UserDefaults/Application Support data is migrated on first access and removed only after the protected write succeeds. Resetting a license removes grant state but intentionally retains the installation identifier so a future activation uses the same seat identity.
+If the Keychain is locked, keep the installation ID and any cached activation.
+A `.pending` status and `stateSnapshot().licenseStorageUnavailable` can indicate
+a temporarily unreadable activation or denial record. Wait for storage to
+unlock, then restore again. A failed legacy Keychain read blocks migration from
+older plaintext data and cannot authorize a replacement activation.
+
+On Apple platforms the activation, machine file, offline token, signing keys, rollback timestamp, and default app-scoped installation identifier are stored in Keychain with `AfterFirstUnlockThisDeviceOnly`. Existing 0.4.x UserDefaults/Application Support data is migrated on first access and removed only after the protected write succeeds. Resetting a license removes grant state but intentionally retains the installation identifier so a future activation uses the same seat identity.
+
+Linux tests use Foundation UserDefaults. That store needs a writable,
+stable user profile and lacks Apple Keychain protection. The SDK flushes
+updates before reporting a cached grant or new installation ID.
 
 ---
 
@@ -632,7 +696,8 @@ What the SDK defends against offline, and what it deliberately does not:
 - **Limit: cold offline sessions.** Before any artifact refresh in this
   process, only the watermark applies. The local clock is never treated as
   trusted: a clock corrected by NTP and a deliberate rollback look identical,
-  and trusting either would lock legitimate users out early.
+  and trusting either would lock legitimate users out early. To request an
+  early signed sample when online, see [Refresh after restart](#refresh-after-restart).
 - **Limit: tolerance window.** A rollback smaller than `maxClockSkewMs` below
   the floor or the watermark is accepted, by design.
 - **Limit: server time.** Signed issuance times come from the licensing
@@ -816,7 +881,7 @@ cancellable.cancel()
 
 // Or use Combine publishers
 licenseSeat.eventPublisher
-    .filter { $0.name.hasPrefix("validation:") }
+    .receive(on: DispatchQueue.main)
     .sink { event in
         switch event.name {
         case "validation:success":
@@ -933,8 +998,10 @@ All errors use a nested format:
 
 Common error codes:
 - `license_not_found` — License key doesn't exist
-- `license_expired` — License has expired
-- `license_suspended` — License has been suspended
+- `expired` — License has expired
+- `revoked` — License has been revoked
+- `suspended` — License has been suspended
+- `not_active` — License is not active (for example pending or canceled)
 - `seat_limit_exceeded` — No available seats
 - `device_not_activated` — Fingerprint does not have an active seat
 - `product_mismatch` — License not valid for this product
@@ -958,12 +1025,56 @@ The following data is required for the licensing service and is not disabled by 
 
 License keys and installation identifiers are sent together and are therefore treated as linked data. LicenseSeat does not use this data for cross-company advertising tracking.
 
+### Refresh after restart
+
+A successful online validation of the cached activation also checks the age of
+the signed grant. When it reaches one day, a third of its effective lifetime,
+or the configured refresh interval, whichever comes first, the SDK schedules a
+background refresh. A zero refresh interval disables this additional check.
+A failed attempt is throttled. Neither cached dates nor a retry grant access.
+
+To establish a signed time sample earlier, set this option before creating
+the SDK instance. It is off by default.
+
+```swift
+config.refreshOfflineGrantOnRestore = true
+```
+
+The first successful online validation of the activation loaded at startup
+can now schedule a background checkout even if the cached grant is young.
+An existing signed time sample or an in-flight checkout avoids the extra
+request. Only the signed issue time of a freshly fetched, verified and
+stored grant can establish the clock floor.
+
+`restoreLicense()` can finish locally. It does not wait for this refresh.
+Setting `autoValidateInterval` to zero still disables automatic validation.
+In that case a successful online validation you request can trigger the
+opt-in. A zero `offlineTokenRefreshInterval` or `offlineFallbackEnabled = false`
+disables the extra checkout. Listen for `offlineAssets:ready` and
+`offlineAssets:fetchError` to distinguish refresh success from failure.
+
+Read updated license metadata from `result.license.metadata` after a successful
+online validation. The matching cached license exposes the same snapshot at
+`currentLicense()?.metadata`. Stored values do not update until another
+validation. Offline metadata reflects the signed grant.
+
+### Optional software version
+
+Set `config.softwareVersion` to a release version before configuring the client
+on every launch. The SDK only sends this top-level `software_version` field
+when you set it. It applies to activation, validation, heartbeats, machine-file
+checkout and offline-token requests, including when telemetry is disabled. Supply 1–64
+visible ASCII characters. A plan may specify an inclusive `minimumVersion`
+and an exclusive `belowVersion` on its `updates` entitlement. A validation
+can return HTTP 200 with `valid == false` and `code == "version_not_entitled"`.
+Check `valid` before using the response.
+
 ### Optional Telemetry (Enabled by Default)
 
 | Field | Example | Purpose |
 |-------|---------|---------|
 | `sdk_name` | `swift` | Identifies the SDK platform |
-| `sdk_version` | `0.6.0` | SDK adoption tracking |
+| `sdk_version` | `0.7.0` | SDK adoption tracking |
 | `os_name` | `macOS` | Platform distribution |
 | `os_version` | `15.2.0` | OS breakdown |
 | `platform` | `native` | Runtime platform |
@@ -1029,20 +1140,18 @@ See Apple's [privacy manifest guidance](https://developer.apple.com/documentatio
 
 ## Example App
 
-An interactive CLI example is included for testing the SDK:
+Set `LICENSESEAT_API_KEY` to a test product's publishable key and
+`LICENSESEAT_PRODUCT_SLUG` to its slug. Set `LICENSESEAT_API_URL` to
+override the production v1 endpoint before running the example.
 
 ```bash
 # From the repository root
 swift run --package-path Examples/LicenseSeatExample
-
-# Or with custom environment
-export LICENSESEAT_API_URL=https://licenseseat.com/api/v1
-export LICENSESEAT_API_KEY=pk_test_123
-export LICENSESEAT_PRODUCT_SLUG=my-app
-swift run --package-path Examples/LicenseSeatExample
 ```
 
-The CLI lets you test activation, validation, entitlements, and deactivation interactively.
+The CLI awaits restoration before displaying its menu. Use the menu for
+subsequent manual validation. Heartbeats are separate. Use test data
+only, as terminal input can be visible.
 
 ---
 
@@ -1081,17 +1190,17 @@ That's it! Swift Package Manager uses git tags for versioning. Once a tag is pus
 
 ```swift
 // Users can now specify the new version
-.package(url: "https://github.com/licenseseat/licenseseat-swift.git", from: "0.6.0")
+.package(url: "https://github.com/licenseseat/licenseseat-swift.git", from: "0.7.0")
 ```
 
 ### Version Requirements for Users
 
 | Requirement      | Example                         | Description                          |
 | ---------------- | ------------------------------- | ------------------------------------ |
-| `from:`          | `from: "0.6.0"`                 | Any version >= 0.6.0 (recommended)   |
-| `exact:`         | `exact: "0.6.0"`                | Exactly version 0.6.0                |
-| `upToNextMajor:` | `.upToNextMajor(from: "0.6.0")` | 0.x.x versions only                  |
-| `upToNextMinor:` | `.upToNextMinor(from: "0.6.0")` | 0.6.x versions only                  |
+| `from:`          | `from: "0.7.0"`                 | 0.7.0 up to 1.0.0 (exclusive)        |
+| `exact:`         | `exact: "0.7.0"`                | Exactly version 0.7.0                |
+| `upToNextMajor:` | `.upToNextMajor(from: "0.7.0")` | 0.7.0 up to 1.0.0 (exclusive)        |
+| `upToNextMinor:` | `.upToNextMinor(from: "0.7.0")` | 0.7.x versions only                  |
 | `branch:`        | `branch: "master"`              | Latest from branch (for development) |
 
 ### CI/CD
@@ -1139,6 +1248,9 @@ swift test --filter EntitlementTests
 
 # Generate code coverage
 swift test --enable-code-coverage
+
+# Build a separate app with MCP Swift SDK 1.0.0 using Swift 6.2.3 or later
+Scripts/test-mcp-compatibility.sh
 ```
 
 The SDK includes 170+ tests covering:
@@ -1281,17 +1393,16 @@ config.offlineTokenRefreshInterval = 259200
 
 ### Error Handling
 
-```swift
-// Before (v0.x)
-catch let error as APIError {
-    print(error.reasonCode)
-}
+Use `APIError.code` in place of the old `reasonCode`. Use
+`LicenseSeatFailure` to display a message without exposing the server
+response.
 
-// Current
-catch let error as APIError {
-    print(error.code)     // Error code from error.code
-    print(error.message)  // Error message from error.message
-    print(error.details)  // Optional additional details
+```swift
+func activationMessage(for error: Error) -> String {
+    if let apiError = error as? APIError, apiError.code == "seat_limit_exceeded" {
+        return "Release a seat on another device first."
+    }
+    return LicenseSeatFailure(error).userMessage
 }
 ```
 

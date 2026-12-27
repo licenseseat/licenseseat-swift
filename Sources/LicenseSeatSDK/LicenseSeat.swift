@@ -153,6 +153,9 @@ public final class LicenseSeat {
     internal var initializationTask: Task<Void, Never>?
     internal var backgroundValidationTask: Task<Void, Never>?
     internal var offlineSyncTask: Task<Void, Never>?
+    internal var lastStaleRefresh: (identity: CachedLicenseIdentity, at: Date)?
+    internal var pendingRestoreSample: CachedLicenseIdentity?
+    internal private(set) var isShutDown = false
 
     /// Timer for connectivity polling (fallback when NWPathMonitor unavailable)
     nonisolated(unsafe) internal var connectivityTimer: Timer?
@@ -246,6 +249,9 @@ public final class LicenseSeat {
 
         // Check for cached license
         if let cachedLicense = cache.getLicense() {
+            if config.refreshOfflineGrantOnRestore, config.offlineAuthorityEnabled {
+                pendingRestoreSample = CachedLicenseIdentity(cachedLicense)
+            }
             if config.deviceIdentifier == nil {
                 DeviceIdentifier.adoptCachedLicenseIdentifier(cachedLicense.deviceId)
             }
@@ -258,7 +264,8 @@ public final class LicenseSeat {
             // is not covered) is not overruled by a cached offline grant.
             if !authoritativeDenialApplies(),
                let offlineResult = await quickVerifyCachedOfflineLocal() {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, !isShutDown,
+                      cachedLicenseMatches(CachedLicenseIdentity(cachedLicense)) else { return }
                 if cache.updateValidation(offlineResult, markValidatedOnline: false) {
                     recordOfflineRuntimeTrust(offlineResult)
                     if offlineResult.valid {
@@ -268,6 +275,7 @@ public final class LicenseSeat {
                     }
                     lastOfflineValidation = offlineResult
                 } else {
+                    recordOfflineWriteFailure(offlineResult)
                     eventBus.emit(.validationOfflineFailed, [
                         "code": "cache_error"
                     ])
@@ -369,6 +377,7 @@ public final class LicenseSeat {
     /// stopped by this; it is fenced by `currentOfflineSyncRequestID` and the
     /// activation-identity checks, which every authoritative decision resets.
     internal func cancelBackgroundLicenseOperations() {
+        pendingRestoreSample = nil
         backgroundValidationTask?.cancel()
         backgroundValidationTask = nil
         offlineSyncTask?.cancel()
@@ -378,6 +387,7 @@ public final class LicenseSeat {
     /// Stop all work owned by an instance that is being replaced, without
     /// deleting the protected activation that its replacement should adopt.
     internal func shutdown() {
+        isShutDown = true
         currentActivationRequestID = nil
         currentValidationRequestID = nil
         currentHeartbeatRequestID = nil

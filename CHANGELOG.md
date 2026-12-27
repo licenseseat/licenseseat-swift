@@ -5,6 +5,33 @@ All notable changes to LicenseSeat will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [0.7.0] - 2026-12-27
+
+### Added
+
+- Set `softwareVersion` to send the app version on activation, validation, heartbeats and offline-grant requests even with telemetry off. The updates entitlement can expose an inclusive minimum and an exclusive upper version.
+- Read refreshed metadata from `currentLicense()?.metadata` after online validation.
+- Set `refreshOfflineGrantOnRestore` to request an early signed time sample after online validation of a restored activation. The default keeps the existing refresh schedule.
+
+### Changed
+
+- Recheck the license deadline, the verified offline deadline and entitlement expiry when reading access. Machine files honor their signed grace period within the configured maximum offline age. Empty validity windows are rejected.
+- Keychain access errors now surface a pending state and block stale migration until access returns.
+
+### Fixed
+
+- Allow SwiftPM to share Swift Crypto 4.x or 5.x with the MCP Swift SDK while keeping compatible 3.x pins starting at 3.15.1.
+- Restore Swift 5.10 Linux builds by using the existing locale identifier fallback where Foundation lacks `Locale.language`.
+- Reconcile matching machine files and legacy tokens left by 0.5.x using their verified signed issue times. A newer valid token can replace an expired file on offline launch. Failed decision writes no longer expose older features.
+- Retain the original `LicenseSeatConfig` and `Entitlement` initializer signatures for apps that pass them as functions.
+- An explicit machine-file checkout immediately after activation now takes precedence over the earlier queued refresh. Linux clients persist validated grants and installation IDs before a short-lived process exits.
+- Refresh aging offline grants after successful online checks. Preserve a server denial of the current seat or a refusal from a background machine-file or legacy token refresh across an outage and relaunch.
+- Complete `deactivate()` when HTTP 404 reports `activation_not_found`. Older servers can return `not_found` with the exact message “Activation not found.” Unrelated 404s and conflicting responses preserve the local grant. A delayed response cannot clear a replacement activation.
+- On Linux, cancelling a request through a caller-provided session no longer blocks on a protocol callback. Requests cancelled before dispatch never reach the injected transport.
+- Document the server’s common license errors as `expired`, `revoked`, `suspended` and `not_active`.
+
 ## [0.6.0] - 2026-11-06
 
 ### Changed
@@ -242,6 +269,8 @@ with (and in places beyond) the Rust SDK.
 - Refresh README and DocC documentation against the actual 0.4.2 API and security behavior
 - Correct the initial changelog entry to the release tag that actually exists (`v0.1.0`)
 
+[Unreleased]: https://github.com/licenseseat/licenseseat-swift/compare/v0.7.0...master
+[0.7.0]: https://github.com/licenseseat/licenseseat-swift/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/licenseseat/licenseseat-swift/compare/v0.5.2...v0.6.0
 [0.4.2]: https://github.com/licenseseat/licenseseat-swift/compare/v0.4.1...v0.4.2
 

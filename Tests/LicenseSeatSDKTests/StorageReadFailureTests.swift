@@ -146,12 +146,48 @@ final class StorageReadFailureTests: LicenseSeatTestCase {
         XCTAssertEqual(after.deviceId, before.deviceId)
     }
 
+    func testLegacyStorageFailureStopsActivationBeforeSendingAndUnlockRecovers() async throws {
+        let license = try XCTUnwrap(sdk.cache.getLicense())
+        sdk.cache.clearLicense()
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let key = try XCTUnwrap(sdk.cache.legacyPrefixed(LicenseCache.Key.license))
+        sdk.cache.userDefaults.set(try encoder.encode(license), forKey: key)
+        sdk.cache.simulatedLegacyReadFailures = [LicenseCache.Key.license]
+        var activations = 0
+        MockURLProtocol.requestHandler = { request in
+            if request.url?.path.hasSuffix("/activate") == true { activations += 1 }
+            throw URLError(.notConnectedToInternet)
+        }
+
+        do {
+            _ = try await sdk.activate(licenseKey: "STORAGE-KEY-0002")
+            XCTFail("expected unavailable legacy storage")
+        } catch let error as LicenseSeatError {
+            XCTAssertEqual(error, .cacheError)
+        }
+        XCTAssertEqual(activations, 0)
+        XCTAssertTrue(sdk.stateSnapshot().licenseStorageUnavailable)
+        sdk.cache.simulatedLegacyReadFailures = []
+        XCTAssertEqual(sdk.cache.getLicense()?.activationId, license.activationId)
+        XCTAssertFalse(sdk.isLicenseStorageUnavailable)
+    }
+
+    func testSnapshotPreservesStorageFailureWhenTheNextReadUnlocks() {
+        sdk.cache.simulatedReadFailureCounts = [LicenseCache.Key.license: 1]
+        let snapshot = sdk.stateSnapshot()
+        guard case .pending = snapshot.status else { return XCTFail("expected pending") }
+        XCTAssertTrue(snapshot.licenseStorageUnavailable)
+        XCTAssertTrue(snapshot.activeEntitlements.isEmpty)
+        XCTAssertFalse(sdk.stateSnapshot().licenseStorageUnavailable)
+    }
+
     func testAnUnreadableDecisionStoreIsNeverReadAsNoDenial() async throws {
         sdk.cache.simulatedReadFailures = [LicenseCache.Key.authoritativeDenial]
         XCTAssertTrue(sdk.authoritativeDenialApplies())
-        if case .active = sdk.getStatus() {
-            XCTFail("an unreadable decision store must not grant")
-        }
+        guard case .pending = sdk.getStatus() else { return XCTFail("expected pending") }
+        XCTAssertTrue(sdk.stateSnapshot().licenseStorageUnavailable)
+        XCTAssertTrue(sdk.stateSnapshot().activeEntitlements.isEmpty)
         sdk.cache.simulatedReadFailures = []
         XCTAssertFalse(sdk.authoritativeDenialApplies())
     }

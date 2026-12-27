@@ -173,11 +173,12 @@ private extension LicenseSeat {
             var denialPersisted = true
             if !result.valid, Self.isAuthoritativeDenialCode(result.code),
                let cached = cache.getLicense() {
+                let updates = result.license.activeEntitlements.first { $0.key == "updates" }
                 denialPersisted = recordAuthoritativeDenial(
                     code: result.code ?? "not_entitled",
                     message: result.message,
-                    ceiling: result.license.activeEntitlements
-                        .first(where: { $0.key == "updates" })?.belowVersion,
+                    ceiling: updates?.belowVersion,
+                    minimum: updates?.minimumVersion,
                     for: cached
                 )
             }
@@ -212,6 +213,9 @@ private extension LicenseSeat {
             // `LicenseCache.anchorLastSeenTimestamp(_:)`.
             guard anchorAuthoritativeTime(Date()) else {
                 throw LicenseSeatError.cacheError
+            }
+            if validatesCachedLicense, let identity = context.cachedIdentity {
+                refreshOfflineGrantAfterValidation(for: identity)
             }
             eventBus.emit(.validationSuccess, result)
             return
@@ -272,9 +276,8 @@ private extension LicenseSeat {
             offlineResult,
             markValidatedOnline: false
         ) else {
-            runtimeTrust = nil
+            recordOfflineWriteFailure(offlineResult)
             if !offlineResult.valid {
-                lastOfflineValidation = offlineResult
                 eventBus.emit(.validationOfflineFailed, offlineResult)
             }
             throw LicenseSeatError.cacheError

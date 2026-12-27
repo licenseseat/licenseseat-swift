@@ -27,6 +27,38 @@ final class LicenseCacheTests: LicenseSeatTestCase {
         super.tearDown()
     }
 
+    #if !canImport(Security)
+    private final class ObservedDefaults: UserDefaults {
+        var writes = 0
+        var allowWrite = true
+        override func synchronize() -> Bool {
+            writes += 1
+            return allowWrite
+        }
+    }
+
+    func testDefaultsCommitGrantAndDeletionBeforeReturning() throws {
+        let observed = try XCTUnwrap(ObservedDefaults(suiteName: suiteName))
+        let storage = LicenseCache(prefix: prefix, userDefaults: observed)
+        XCTAssertTrue(storage.setLicense(makeLicense()))
+        XCTAssertGreaterThan(observed.writes, 0)
+        let writes = observed.writes
+        storage.clearLicense()
+        XCTAssertGreaterThan(observed.writes, writes)
+        XCTAssertNil(storage.getLicense())
+    }
+
+    func testDefaultsRefuseUncommittedGrantOrDeviceIdentity() throws {
+        let observed = try XCTUnwrap(ObservedDefaults(suiteName: suiteName))
+        let storage = LicenseCache(prefix: prefix, userDefaults: observed)
+        observed.allowWrite = false
+        XCTAssertFalse(storage.setLicense(makeLicense()))
+        XCTAssertNil(storage.getLicense())
+        XCTAssertThrowsError(try DeviceIdentifier.generate(userDefaults: observed))
+        XCTAssertThrowsError(try DeviceIdentifier.generate(userDefaults: observed))
+    }
+    #endif
+
     func testLicenseRoundTripAndClear() {
         let license = makeLicense()
 
@@ -39,6 +71,36 @@ final class LicenseCacheTests: LicenseSeatTestCase {
 
         cache.clearLicense()
         XCTAssertNil(cache.getLicense())
+    }
+
+    func testLockedLegacyItemsBlockAllPlaintextMigrationUntilUnlock() throws {
+        for key in LicenseCache.Key.clearedOnReset + [LicenseCache.Key.lastSeenTimestamp] {
+            let item = try XCTUnwrap(cache.legacyPrefixed(key))
+            let value = Data("legacy-fixture".utf8)
+            defaults.set(value, forKey: item)
+            cache.simulatedLegacyReadFailures = [key]
+            XCTAssertNil(cache.protectedData(forKey: key), key)
+            XCTAssertTrue(cache.failedReadKeys.contains(key), key)
+            XCTAssertEqual(defaults.data(forKey: item), value, key)
+            cache.simulatedLegacyReadFailures = []
+            XCTAssertEqual(cache.protectedData(forKey: key), value, key)
+            XCTAssertFalse(cache.failedReadKeys.contains(key), key)
+            XCTAssertNil(defaults.data(forKey: item), key)
+        }
+    }
+
+    func testLockedLegacyWatermarkNeverFallsBackToAnEarlierPreference() {
+        let key = LicenseCache.Key.lastSeenTimestamp
+        defaults.set(2_000.0, forKey: prefix + key)
+        cache.simulatedLegacyReadFailures = [key]
+        XCTAssertTrue(cache.lastSeenTimestampIsUnreadable())
+        XCTAssertNil(cache.getLastSeenTimestamp())
+        XCTAssertTrue(cache.lastSeenTimestampReadFailed)
+        XCTAssertFalse(cache.setLastSeenTimestamp(1_000))
+        XCTAssertEqual(defaults.double(forKey: prefix + key), 2_000)
+        cache.simulatedLegacyReadFailures = []
+        XCTAssertEqual(cache.getLastSeenTimestamp(), 2_000)
+        XCTAssertFalse(cache.lastSeenTimestampReadFailed)
     }
 
     func testMigratesLegacyPlaintextLicenseWithoutLosingIt() throws {

@@ -34,6 +34,8 @@ struct AuthoritativeDecisionRecord: Codable, Equatable, Sendable {
     var acceptedVersions: [String] = []
     /// The most recent version denial's own `updates` ceiling, if it carried one.
     var ceiling: String?
+    /// Inclusive lower bound received with the same version denial.
+    var minimum: String?
     /// The most recent version denial's message, for status display.
     var versionDenialMessage: String?
 
@@ -63,15 +65,26 @@ extension LicenseSeat {
 
     /// The app version reported to the server (what its version gate checks).
     var reportedAppVersion: String? {
-        TelemetryPayload.reportedAppVersion(override: config.appVersion)
+        config.softwareVersion ?? TelemetryPayload.reportedAppVersion(override: config.appVersion)
     }
 
-    /// The version this SDK actually submits with licensing requests, which
-    /// is the only version the server's gate can have checked. It travels in
-    /// the optional telemetry object, so with telemetry disabled nothing was
-    /// checked and no version decision can be inferred.
+    /// Only an explicit declaration or enabled telemetry submits a version.
     var submittedAppVersion: String? {
-        config.telemetryEnabled ? reportedAppVersion : nil
+        config.softwareVersion ?? (config.telemetryEnabled ? reportedAppVersion : nil)
+    }
+
+    /// Missing bounds are open. Malformed bounds cannot prove coverage.
+    private static func inDeclaredRange(_ version: String, minimum: String?, ceiling: String?) -> Bool {
+        guard minimum != nil || ceiling != nil, let current = serverCoreVersion(version) else { return false }
+        if let minimum {
+            guard let floor = serverCoreVersion(minimum),
+                  !current.lexicographicallyPrecedes(floor) else { return false }
+        }
+        if let ceiling {
+            guard let limit = serverCoreVersion(ceiling),
+                  current.lexicographicallyPrecedes(limit) else { return false }
+        }
+        return true
     }
 
     // MARK: - Reading
@@ -130,10 +143,7 @@ extension LicenseSeat {
         if record.acceptedVersions.contains(where: { Self.sameVersion($0, current) }) {
             return nil
         }
-        if let ceiling = record.ceiling,
-           let currentCore = Self.serverCoreVersion(current),
-           let ceilingCore = Self.serverCoreVersion(ceiling),
-           currentCore.lexicographicallyPrecedes(ceilingCore) {
+        if Self.inDeclaredRange(current, minimum: record.minimum, ceiling: record.ceiling) {
             return nil
         }
         return refusal
@@ -150,6 +160,7 @@ extension LicenseSeat {
         code: String,
         message: String?,
         ceiling: String?,
+        minimum: String? = nil,
         for license: License
     ) -> Bool {
         var record = currentDecisionsForWriting(license)
@@ -159,13 +170,12 @@ extension LicenseSeat {
                 record.deniedVersions.append(version)
             }
             record.acceptedVersions.removeAll { Self.sameVersion($0, version) }
-            if let ceiling {
-                record.ceiling = ceiling
-                // A fresh, restrictive ceiling outranks historical acceptance.
-                record.acceptedVersions.removeAll { accepted in
-                    guard let acceptedCore = Self.serverCoreVersion(accepted),
-                          let ceilingCore = Self.serverCoreVersion(ceiling) else { return true }
-                    return !acceptedCore.lexicographicallyPrecedes(ceilingCore)
+            // A refusal without bounds cannot attest to a previous range.
+            record.minimum = minimum
+            record.ceiling = ceiling
+            if minimum != nil || ceiling != nil {
+                record.acceptedVersions.removeAll {
+                    !Self.inDeclaredRange($0, minimum: minimum, ceiling: ceiling)
                 }
             }
             record.versionDenialMessage = message

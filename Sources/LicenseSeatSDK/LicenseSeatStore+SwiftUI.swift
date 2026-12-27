@@ -11,16 +11,18 @@ import SwiftUI
 /// Property-wrapper exposing the current ``LicenseStatus`` inside SwiftUI views.
 @propertyWrapper
 public struct LicenseState: DynamicProperty {
-    @StateObject private var store = LicenseSeatStore.shared
+    @ObservedObject private var store: LicenseSeatStore
     public var wrappedValue: LicenseStatus { store.status }
     public var projectedValue: LicenseStatus { store.status }
-    public init() {}
+    public init() {
+        _store = ObservedObject(wrappedValue: .shared)
+    }
 }
 
 /// Property-wrapper for checking a specific entitlement's status inside SwiftUI views.
 @propertyWrapper
 public struct EntitlementState: DynamicProperty {
-    @StateObject private var store = LicenseSeatStore.shared
+    @ObservedObject private var store: LicenseSeatStore
     private let entitlementId: String
 
     public var wrappedValue: Bool {
@@ -32,6 +34,7 @@ public struct EntitlementState: DynamicProperty {
     }
 
     public init(_ id: String) {
+        _store = ObservedObject(wrappedValue: .shared)
         self.entitlementId = id
     }
 }

@@ -53,6 +53,22 @@ extension LicenseCache {
         removeLegacyData(forKey: Key.machineFile)
     }
 
+    /// A failed read is not proof of deletion. Never delete the surviving
+    /// grant or treat a partial migration as a successful replacement.
+    func retireSupersededArtifact(_ key: String) -> Bool {
+        guard key == Key.machineFile || key == Key.offlineToken,
+              !simulatedWriteFailures.contains(key) else { return false }
+        let survivor = key == Key.machineFile ? Key.offlineToken : Key.machineFile
+        guard case .found = readProtectedOutcome(forKey: survivor) else { return false }
+        if case .failed = readProtectedOutcome(forKey: key, legacy: true) { return false }
+        guard !Task.isCancelled else { return false }
+        deleteProtectedData(forKey: key)
+        removeLegacyData(forKey: key)
+        guard case .notFound = readProtectedOutcome(forKey: key),
+              case .notFound = readProtectedOutcome(forKey: key, legacy: true) else { return false }
+        return legacyPrefixed(key).flatMap { userDefaults.object(forKey: $0) } == nil
+    }
+
     // MARK: - Signing Keys
 
     func getPublicKey(_ keyId: String) -> String? {
@@ -104,6 +120,7 @@ extension LicenseCache {
             return value
         }
 
+        guard !lastSeenTimestampReadFailed else { return nil }
         let legacyValue = legacyPreferenceValue(forKey: Key.lastSeenTimestamp)
         guard legacyValue > 0 else { return nil }
         setLastSeenTimestamp(legacyValue)
@@ -116,17 +133,17 @@ extension LicenseCache {
         guard timestamp.isFinite, timestamp > 0 else { return false }
 
         // Never ratchet over a watermark we could not read: that could lower it.
-        if case .failed = readProtectedOutcome(forKey: Key.lastSeenTimestamp) {
-            return false
+        func timestampValue(_ outcome: ProtectedReadOutcome) -> TimeInterval? {
+            guard case .found(let data) = outcome,
+                  let string = String(data: data, encoding: .utf8) else { return nil }
+            return TimeInterval(string)
         }
-        let protectedValue = readProtectedData(forKey: Key.lastSeenTimestamp)
-            .flatMap { String(data: $0, encoding: .utf8) }
-            .flatMap(TimeInterval.init)
-        let legacyProtectedValue = readLegacyProtectedData(
-            forKey: Key.lastSeenTimestamp
-        )
-            .flatMap { String(data: $0, encoding: .utf8) }
-            .flatMap(TimeInterval.init)
+        let current = readProtectedOutcome(forKey: Key.lastSeenTimestamp)
+        if case .failed = current { return false }
+        let legacy = readProtectedOutcome(forKey: Key.lastSeenTimestamp, legacy: true)
+        if case .failed = legacy { return false }
+        let protectedValue = timestampValue(current)
+        let legacyProtectedValue = timestampValue(legacy)
         let legacyValue = legacyPreferenceValue(forKey: Key.lastSeenTimestamp)
         let protectedWatermark = protectedValue.flatMap {
             $0.isFinite && $0 > 0 ? $0 : nil

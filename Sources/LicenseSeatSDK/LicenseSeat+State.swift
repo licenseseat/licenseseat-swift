@@ -29,7 +29,7 @@ public extension LicenseSeat {
         }
         guard
               let validation = license.validation,
-              validation.valid else {
+              validation.valid, !decisionExpired(validation) else {
             return EntitlementStatus(active: false, reason: .noLicense, expiresAt: nil, entitlement: nil)
         }
 
@@ -39,7 +39,7 @@ public extension LicenseSeat {
         }
 
         if let expiresAt = entitlement.expiresAt {
-            if expiresAt < authorizationTime() {
+            if expiresAt <= authorizationTime() {
                 return EntitlementStatus(
                     active: false,
                     reason: .expired,
@@ -64,6 +64,9 @@ public extension LicenseSeat {
         }
 
         if let refusal = authoritativeRefusal() {
+            if refusal.code == "license_storage_unavailable" {
+                return .pending(message: refusal.message ?? "License storage is temporarily unavailable")
+            }
             return .invalid(message: refusal.message ?? refusal.code)
         }
 
@@ -84,12 +87,19 @@ public extension LicenseSeat {
             return .invalid(message: message)
         }
 
+        if decisionExpired(validation) {
+            if lastOfflineValidation?.license.key == license.licenseKey {
+                return .offlineInvalid(message: "Offline authorization expired")
+            }
+            return .invalid(message: "License expired")
+        }
+
         let details = LicenseStatusDetails(
             license: license.licenseKey,
             device: license.deviceId,
             activatedAt: license.activatedAt,
             lastValidated: license.lastValidated,
-            entitlements: validation.license.activeEntitlements
+            entitlements: unexpiredEntitlements(of: validation)
         )
 
         if lastOfflineValidation?.valid == true,

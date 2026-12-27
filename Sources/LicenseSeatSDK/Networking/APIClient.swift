@@ -206,11 +206,15 @@ final class APIClient {
                 )
 
                 guard (200...299).contains(httpResponse.statusCode) else {
-                    throw decodeAPIError(data: data, status: httpResponse.statusCode)
+                    throw decodeAPIError(
+                        data: data,
+                        status: httpResponse.statusCode,
+                        forDeactivation: T.self == DeactivationResponse.self
+                    )
                 }
 
                 markOnlineAfterSuccess()
-                return try decodeSuccess(data)
+                return try decodeSuccess(data, status: httpResponse.statusCode)
             } catch {
                 // Cancellation is a caller decision, not a connectivity change,
                 // and must never trigger another HTTP request.
@@ -245,7 +249,11 @@ final class APIClient {
         // An injected session keeps its caller-owned delegate and lifecycle.
         // Acceptance is still bounded below, but callers that inject a session
         // own incremental-delivery and redirect policy during transfer.
+        #if os(Linux)
+        return try await InjectedSessionRequest.data(for: request, using: session)
+        #else
         return try await session.data(for: request)
+        #endif
     }
 
     private func validatedMaximumRetries() throws -> Int {
@@ -286,7 +294,7 @@ final class APIClient {
         return httpResponse
     }
 
-    private func decodeSuccess<T: Decodable>(_ data: Data) throws -> T {
+    private func decodeSuccess<T: Decodable>(_ data: Data, status: Int) throws -> T {
         if let emptyResponse = EmptyResponse() as? T {
             return emptyResponse
         }
@@ -299,10 +307,15 @@ final class APIClient {
             )
         }
         try StrictJSON.validate(data, limits: .api)
+        if T.self == DeactivationResponse.self,
+           let body = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+           body["error"] != nil || body["errors"] != nil || body["code"] != nil {
+            throw APIError(message: "Conflicting deactivation response.", status: status)
+        }
         return try decoder.decode(T.self, from: data)
     }
 
-    private func decodeAPIError(data: Data, status: Int) -> APIError {
+    private func decodeAPIError(data: Data, status: Int, forDeactivation: Bool) -> APIError {
         guard data.count <= Self.maxResponseBytes else {
             return APIError(
                 code: "response_too_large",
@@ -318,6 +331,10 @@ final class APIClient {
             )
         }
         let responseData = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+        if forDeactivation, [404, 410, 422].contains(status),
+           DeactivationResponse.hasConflictingErrors(responseData) {
+            return APIError(message: "Conflicting deactivation response.", status: status)
+        }
         return APIError(from: responseData, status: status)
     }
 

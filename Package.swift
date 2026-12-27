@@ -19,7 +19,7 @@ let package = Package(
         // Documentation Plugin (command plugin; no runtime impact)
         .package(url: "https://github.com/swiftlang/swift-docc-plugin", from: "1.5.0"),
         // SwiftCrypto fallback for cross-platform Ed25519 verification
-        .package(url: "https://github.com/apple/swift-crypto.git", from: "3.15.1"),
+        .package(url: "https://github.com/apple/swift-crypto.git", "3.15.1"..<"6.0.0"),
     ],
     targets: [
         // Targets are the basic building blocks of a package, defining a module or a test suite.

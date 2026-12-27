@@ -38,7 +38,7 @@ public struct LicenseSeatConfig {
     internal static let maximumRequestTimeout: TimeInterval = 300
 
     /// The current SDK version. Single source of truth for version information.
-    public static let sdkVersion = "0.6.0"
+    public static let sdkVersion = "0.7.0"
 
     /// The production API base URL (v1). Single source of truth for the default endpoint.
     public static let productionAPIBaseURL = "https://licenseseat.com/api/v1"
@@ -121,6 +121,10 @@ public struct LicenseSeatConfig {
     /// Defaults to `true`; disabling this option alone does not establish legal compliance.
     public var telemetryEnabled: Bool
 
+    /// Optional version for license decisions. Sent on gated license actions
+    /// even when telemetry is disabled. Use 1–64 visible ASCII characters.
+    public var softwareVersion: String?
+
     /// Application version reported in telemetry. When `nil` the SDK reads
     /// `CFBundleShortVersionString` from the main bundle, which is unavailable
     /// for command-line tools and SPM-embedded hosts. An explicit value that is
@@ -135,6 +139,12 @@ public struct LicenseSeatConfig {
 
     /// Interval for refreshing offline token (in seconds)
     public var offlineTokenRefreshInterval: TimeInterval
+
+    /// Once the activation loaded at startup first passes online validation,
+    /// request a fresh signed grant even when the cached grant is young.
+    /// Defaults to false. This does not start validation or wait for a
+    /// refresh. A zero refresh interval or disabled offline access opts out.
+    public var refreshOfflineGrantOnRestore: Bool = false
 
     /// Determines how the SDK should behave when the network is unavailable or the
     /// backend returns an *unexpected* (≥500) server error during validation cycles.
@@ -182,14 +192,14 @@ public struct LicenseSeatConfig {
     /// Whether the legacy signed offline token remains a fallback offline
     /// artifact. Defaults to `true`.
     ///
-    /// Machine files are always preferred: offline refresh checks one out
-    /// first and offline verification tries the cached machine file first.
+    /// Refresh and verification try the machine file first. If a 0.5.x
+    /// installation cached both artifacts, a newer verified token for this
+    /// installation can replace the file when legacy tokens are enabled.
     /// When this is `true`, a machine-file checkout that fails for any reason
     /// other than an authoritative license decision (for example a server that
     /// predates the endpoint, or an API key that lacks the
     /// `licenses:machine_file` scope) falls back to the legacy
-    /// `offline-token` endpoint, and a cached legacy token is still accepted
-    /// when no valid machine file is available.
+    /// `offline-token` endpoint. A signed license refusal remains final.
     ///
     /// Set it to `false` for machine-file-only behaviour, matching the Rust
     /// SDK's default `enable_legacy_offline_tokens = false`. The Swift default
@@ -202,7 +212,7 @@ public struct LicenseSeatConfig {
         return LicenseSeatConfig()
     }
 
-    /// Initialize with custom values
+    /// Create a configuration without declaring a software version for license decisions.
     public init(
         apiBaseUrl: String = LicenseSeatConfig.productionAPIBaseURL,
         apiKey: String? = nil,
@@ -225,6 +235,44 @@ public struct LicenseSeatConfig {
         maxOfflineDays: Int = 0,
         maxClockSkewMs: TimeInterval = 300000
     ) {
+        self.init(
+            apiBaseUrl: apiBaseUrl, apiKey: apiKey, productSlug: productSlug,
+            storagePrefix: storagePrefix, deviceIdentifier: deviceIdentifier,
+            autoValidateInterval: autoValidateInterval, heartbeatInterval: heartbeatInterval,
+            networkRecheckInterval: networkRecheckInterval, requestTimeout: requestTimeout,
+            maxRetries: maxRetries, retryDelay: retryDelay, debug: debug,
+            telemetryEnabled: telemetryEnabled, softwareVersion: nil,
+            appVersion: appVersion, appBuild: appBuild,
+            offlineTokenRefreshInterval: offlineTokenRefreshInterval,
+            offlineFallbackMode: offlineFallbackMode, offlineFallbackEnabled: offlineFallbackEnabled,
+            maxOfflineDays: maxOfflineDays, maxClockSkewMs: maxClockSkewMs
+        )
+    }
+
+    /// Declare a software version for license decisions independently of telemetry.
+    public init(
+        apiBaseUrl: String = LicenseSeatConfig.productionAPIBaseURL,
+        apiKey: String? = nil,
+        productSlug: String? = nil,
+        storagePrefix: String = "licenseseat_",
+        deviceIdentifier: String? = nil,
+        autoValidateInterval: TimeInterval = 3600,
+        heartbeatInterval: TimeInterval = 300,
+        networkRecheckInterval: TimeInterval = 30,
+        requestTimeout: TimeInterval = 30,
+        maxRetries: Int = 3,
+        retryDelay: TimeInterval = 1,
+        debug: Bool = false,
+        telemetryEnabled: Bool = true,
+        softwareVersion: String?,
+        appVersion: String? = nil,
+        appBuild: String? = nil,
+        offlineTokenRefreshInterval: TimeInterval = 259200,
+        offlineFallbackMode: OfflineFallbackMode = .networkOnly,
+        offlineFallbackEnabled: Bool = true,
+        maxOfflineDays: Int = 0,
+        maxClockSkewMs: TimeInterval = 300000
+    ) {
         self.apiBaseUrl = apiBaseUrl
         self.apiKey = apiKey
         self.productSlug = productSlug
@@ -238,6 +286,7 @@ public struct LicenseSeatConfig {
         self.retryDelay = retryDelay
         self.debug = debug
         self.telemetryEnabled = telemetryEnabled
+        self.softwareVersion = softwareVersion
         self.appVersion = appVersion
         self.appBuild = appBuild
         self.offlineTokenRefreshInterval = offlineTokenRefreshInterval

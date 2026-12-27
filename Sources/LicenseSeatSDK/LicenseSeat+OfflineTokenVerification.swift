@@ -54,7 +54,7 @@ extension LicenseSeat {
         guard !token.fingerprint.isEmpty else {
             throw OfflineVerificationFailure(code: "fingerprint_missing")
         }
-        guard token.iat <= token.nbf, token.nbf <= token.exp else {
+        guard token.iat <= token.nbf, token.nbf < token.exp else {
             throw OfflineVerificationFailure(code: "invalid_time_window")
         }
         let (lifetime, lifetimeOverflowed) = token.exp
@@ -142,7 +142,7 @@ extension LicenseSeat {
         guard nowUnix < token.exp else {
             throw OfflineVerificationFailure(code: "token_expired")
         }
-        guard token.iat <= token.nbf, token.nbf <= token.exp else {
+        guard token.iat <= token.nbf, token.nbf < token.exp else {
             throw OfflineVerificationFailure(code: "invalid_time_window")
         }
         guard nowUnix + clockSkewSeconds >= token.nbf else {
@@ -174,9 +174,25 @@ extension LicenseSeat {
         let (configuredGrace, graceOverflow) = config.maxOfflineDays
             .multipliedReportingOverflow(by: 86_400)
         let maximumOfflineSeconds = graceOverflow ? Int.max : configuredGrace
-        guard offlineAge <= maximumOfflineSeconds else {
+        guard offlineAge < maximumOfflineSeconds else {
             throw OfflineVerificationFailure(code: "grace_period_expired")
         }
+    }
+
+    /// Compute the exclusive deadline after verification. Signed grace
+    /// extends the machine file alone, never the license or local policy.
+    func verifiedOfflineDeadline(
+        issuedAt: Int,
+        expiresAt: Int,
+        grace: Int = 0,
+        licenseExpiresAt: Int?
+    ) -> Date {
+        var end = Double(expiresAt) + Double(grace)
+        if let licenseExpiresAt { end = min(end, Double(licenseExpiresAt)) }
+        if config.maxOfflineDays > 0 {
+            end = min(end, Double(issuedAt) + Double(config.maxOfflineDays) * 86_400)
+        }
+        return Date(timeIntervalSince1970: end)
     }
 
     /// Record an authoritative online acceptance: re-anchor the persisted

@@ -32,7 +32,9 @@ extension LicenseSeat {
     /// Verify the cached offline artifact and return a validation result.
     /// Use this to validate the license when the device is offline.
     ///
-    /// The cached machine file is tried first. When it is absent or does not
+    /// The cached machine file is tried first. If an older SDK left two
+    /// matching grants, their verified signed issue times determine which
+    /// one to keep. When the machine file is absent or does not
     /// verify, and ``LicenseSeatConfig/legacyOfflineTokensEnabled`` is `true`,
     /// the cached legacy offline token is tried next. Artifacts are downloaded
     /// by `syncOfflineAssets()`. With nothing cached the result is invalid
@@ -70,11 +72,14 @@ extension LicenseSeat {
                 machineFile,
                 allowNetwork: true
             )
+            if let refusal = authoritativeDenialRefusal() { return refusal }
             if let result, result.valid { return result }
             if let code = result?.code, Self.definitiveMachineFileVerdicts.contains(code) {
                 return result ?? makeOfflineValidationResponse(valid: false, code: code)
             }
             machineFileFailure = result
+        } else if cache.failedReadKeys.contains(LicenseCache.Key.machineFile) {
+            return makeOfflineValidationResponse(valid: false, code: "cache_error")
         }
         guard config.legacyOfflineTokensEnabled,
               let offlineToken = cache.getOfflineToken() else {
@@ -109,11 +114,16 @@ extension LicenseSeat {
     func quickVerifyCachedOfflineLocal() async -> ValidationResponse? {
         guard config.offlineAuthorityEnabled else { return nil }
 
-        if let machineFile = cache.getMachineFile(),
+        let machineFile = cache.getMachineFile()
+        if cache.failedReadKeys.contains(LicenseCache.Key.machineFile) {
+            return makeOfflineValidationResponse(valid: false, code: "cache_error")
+        }
+        if let machineFile,
            let result = await verifyCachedMachineFileForAuthorization(
                machineFile,
                allowNetwork: false
            ) {
+            if let refusal = authoritativeDenialRefusal() { return refusal }
             if result.valid { return result }
             if let code = result.code, Self.definitiveMachineFileVerdicts.contains(code) {
                 return result
@@ -223,7 +233,8 @@ extension LicenseSeat {
     func makeOfflineValidationResponse(
         valid: Bool,
         code: String?,
-        token: OfflineTokenResponse? = nil
+        token: OfflineTokenResponse? = nil,
+        expectedLicenseKey: String? = nil
     ) -> ValidationResponse {
         // Create a minimal license response from the token if available
         let licenseResponse: LicenseResponse
@@ -260,11 +271,11 @@ extension LicenseSeat {
             // Preserve the cached identity for error cases where no token was
             // available. Status correlation must never fall back to an empty
             // license key and accidentally leave the old grant looking active.
-            let cachedLicense = cache.getLicense()
+            let key = expectedLicenseKey ?? cache.getLicense()?.licenseKey ?? ""
             entitlements = []
             licenseResponse = LicenseResponse(
                 object: "license",
-                key: cachedLicense?.licenseKey ?? "",
+                key: key,
                 status: "unknown",
                 startsAt: nil,
                 expiresAt: nil,
@@ -288,7 +299,12 @@ extension LicenseSeat {
             message: code.map { "Offline validation: \($0)" },
             warnings: nil,
             license: licenseResponse,
-            activation: nil
+            activation: nil,
+            verifiedOfflineDeadline: token.map {
+                verifiedOfflineDeadline(
+                    issuedAt: $0.token.iat, expiresAt: $0.token.exp, licenseExpiresAt: $0.token.licenseExpiresAt
+                )
+            }
         )
     }
 }
