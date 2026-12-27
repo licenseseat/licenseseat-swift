@@ -62,6 +62,8 @@ run_classifier_self_test() {
   assert_classification 0 0 "${completion_marker} failures=0\n"
   assert_classification 2 124 "${completion_marker} failures=0\n"
   assert_classification 1 124 ""
+  assert_classification 1 124 "*** Signal 6: Backtracing ***\n"
+  assert_classification 1 137 "${completion_marker} failures=0\n"
   assert_classification 1 124 "${completion_marker} failures=1\n"
   assert_classification 1 1 "${completion_marker} failures=0\n"
   assert_classification 1 0 \
@@ -113,6 +115,9 @@ if [[ ! -s "$test_list" ]]; then
   exit 1
 fi
 
+# Capture a bounded Swift backtrace if setup, the body or cleanup stalls.
+# Never write a core file, retry the case or accept a missing marker.
+ulimit -c 0
 executed_count=0
 runner_teardown_stall_count=0
 while IFS= read -r test_case; do
@@ -121,8 +126,10 @@ while IFS= read -r test_case; do
   printf 'Running %s\n' "$test_case"
 
   set +e
-  timeout --foreground "${test_timeout_seconds}s" \
-    "$test_binary" "$test_case" > "$test_output" 2>&1
+  LICENSESEAT_XCTEST_TRACE_TIMEOUT=1 \
+    SWIFT_BACKTRACE="enable=yes,interactive=no,color=no,sanitize=yes,threads=all,registers=none,images=none,limit=32" \
+    timeout --foreground --signal=ALRM --kill-after=10s "${test_timeout_seconds}s" \
+      "$test_binary" "$test_case" > "$test_output" 2>&1
   status=$?
   set -e
   cat "$test_output"

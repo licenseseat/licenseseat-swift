@@ -84,6 +84,9 @@ extension LicenseCache {
             return false
         }
         var keys = getPublicKeys()
+        // A failed read is not an empty list. A replacement would discard
+        // other cached keys, including entries awaiting legacy migration.
+        guard !failedReadKeys.contains(Key.publicKeys) else { return false }
         guard keys[keyId] != nil || keys.count < Self.maxPublicKeys else {
             return false
         }

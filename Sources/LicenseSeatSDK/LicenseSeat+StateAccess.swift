@@ -45,10 +45,13 @@ extension LicenseSeat {
 
     /// The trust record, only while it still describes the cached activation.
     private var currentRuntimeTrust: TrustedLicenseSource? {
-        guard let runtimeTrust, cachedLicenseMatches(runtimeTrust.identity) else {
-            return nil
-        }
-        if let result = runtimeTrust.validation, decisionExpired(result) {
+        guard runtimeTrust != nil, let license = cache.getLicense() else { return nil }
+        return trustedSource(for: license)
+    }
+
+    private func trustedSource(for license: License) -> TrustedLicenseSource? {
+        guard let runtimeTrust, CachedLicenseIdentity(license) == runtimeTrust.identity else { return nil }
+        if let result = runtimeTrust.validation, decisionExpired(result, for: license) {
             return .failClosedDenial
         }
         return runtimeTrust.source
@@ -56,13 +59,13 @@ extension LicenseSeat {
 
     /// Check at use time, including immediately after sleep. The cached
     /// validation may be a decoded copy and intentionally has no local proof.
-    func decisionExpired(_ validation: ValidationResponse) -> Bool {
+    func decisionExpired(_ validation: ValidationResponse, for license: License) -> Bool {
         guard validation.valid else { return false }
         let now = authorizationTime()
         if let expiry = validation.license.expiresAt, expiry <= now { return true }
         guard let trust = runtimeTrust, trust.source == .signedOfflineArtifact,
               trust.identity.licenseKey == validation.license.key,
-              cachedLicenseMatches(trust.identity) else { return false }
+              CachedLicenseIdentity(license) == trust.identity else { return false }
         guard let deadline = trust.validation?.verifiedOfflineDeadline else { return true }
         return now >= deadline
     }
@@ -127,37 +130,26 @@ public extension LicenseSeat {
     /// reading ``getStatus()``, ``currentLicense()``, ``isOnline`` and
     /// friends one by one (or the stringly `LicenseSeatStore.debugReport()`).
     func stateSnapshot() -> LicenseStateSnapshot {
-        let status = getStatus()
-        // Preserve the status observation if the Keychain unlocks on a
-        // subsequent read while constructing this snapshot.
-        let unavailable: Bool
-        if case .pending = status {
-            unavailable = isLicenseStorageUnavailable
-                || cache.failedReadKeys.contains(LicenseCache.Key.authoritativeDenial)
-        } else {
-            unavailable = false
-        }
         let license = cache.getLicense()
-        let validation = license?.validation
-        let grantsAccess: Bool
+        let status = licenseStatus(for: license)
+        let unavailable = status == Self.storageUnavailableStatus
+        let entitlements: [Entitlement]
         switch status {
-        case .active, .offlineValid:
-            grantsAccess = true
+        case .active(let details), .offlineValid(let details):
+            entitlements = details.entitlements
         default:
-            grantsAccess = false
+            entitlements = []
         }
         return LicenseStateSnapshot(
             status: status,
             isOnline: isOnline,
             license: license,
-            validation: validation,
-            activeEntitlements: grantsAccess
-                ? validation.map(unexpiredEntitlements(of:)) ?? []
-                : [],
-            trustedSource: currentRuntimeTrust,
+            validation: license?.validation,
+            activeEntitlements: entitlements,
+            trustedSource: unavailable ? nil : license.flatMap(trustedSource(for:)),
             lastSeenTimestamp: lastSeenTimestamp(),
             nextAutoValidationAt: nextAutoValidationAt,
-            licenseStorageUnavailable: unavailable || (license == nil && isLicenseStorageUnavailable)
+            licenseStorageUnavailable: unavailable
         )
     }
 
@@ -174,19 +166,24 @@ public extension LicenseSeat {
     func restoreLicense() async -> RestoreResult {
         await waitForInitialization()
         guard let cachedLicense = cache.getLicense() else {
+            // A second read may succeed. Keep the error and status tied
+            // to the same observation that stopped this restore.
+            let unavailable = isLicenseStorageUnavailable
             return RestoreResult(
                 restored: false,
-                status: getStatus(),
+                status: unavailable ? Self.storageUnavailableStatus : .inactive(message: "No license activated"),
                 license: nil,
                 validation: nil,
-                error: isLicenseStorageUnavailable ? LicenseSeatError.cacheError : nil
+                error: unavailable ? LicenseSeatError.cacheError : nil
             )
         }
 
+        let license: License?
         var validation: ValidationResponse?
         var failure: (any Error)?
-        if let source = currentRuntimeTrust, source != .failClosedDenial {
+        if let source = trustedSource(for: cachedLicense), source != .failClosedDenial {
             // Already re-established by this process; no network request.
+            license = cachedLicense
             validation = runtimeTrust?.validation
         } else {
             do {
@@ -194,26 +191,29 @@ public extension LicenseSeat {
             } catch {
                 failure = error
             }
+            // Validation can suspend or replace the activation. Re-read it
+            // once, then use that observation for every field we return.
+            license = cache.getLicense()
         }
 
         // Restored means this process actually re-established access. A
         // non-authoritative failure (rate limit, auth, transport without
         // fallback) leaves the persisted status in place, which is reported
         // in `status` but is not a restoration.
-        let status = getStatus()
+        let status = licenseStatus(for: license)
         let restored: Bool
         switch status {
         case .active, .offlineValid:
-            restored = failure == nil && currentRuntimeTrust != nil
+            restored = failure == nil && license.flatMap(trustedSource(for:)) != nil
         default:
             restored = false
         }
         return RestoreResult(
             restored: restored,
             status: status,
-            license: cache.getLicense(),
-            validation: validation,
-            error: failure
+            license: license,
+            validation: license == nil && status == Self.storageUnavailableStatus ? nil : validation,
+            error: failure ?? (status == Self.storageUnavailableStatus ? LicenseSeatError.cacheError : nil)
         )
     }
 }
@@ -222,7 +222,41 @@ extension LicenseSeat {
     /// The cached activation, or why there is none: an unreadable store is a
     /// transient ``LicenseSeatError/cacheError``, never "not activated".
     func requireCachedLicense() throws -> License {
-        if let license = cache.getLicense() { return license }
-        throw isLicenseStorageUnavailable ? LicenseSeatError.cacheError : LicenseSeatError.noActiveLicense
+        guard let license = try readCachedLicense() else { throw LicenseSeatError.noActiveLicense }
+        return license
+    }
+
+    /// Stateless requests may proceed only when the activation is known to be absent.
+    func readCachedLicense() throws -> License? {
+        let license = cache.getLicense()
+        if license == nil && isLicenseStorageUnavailable { throw LicenseSeatError.cacheError }
+        return license
+    }
+
+    static var storageUnavailableStatus: LicenseStatus {
+        .pending(message: "License storage is temporarily unavailable")
+    }
+
+    /// Retain the saved decision, but do not grant from it while local
+    /// verification is incomplete. A later successful validation clears this.
+    func recordUnavailableOfflineStorage(for licenseKey: String) {
+        runtimeTrust = nil
+        lastOfflineValidation = makeOfflineValidationResponse(
+            valid: false, code: "cache_error", expectedLicenseKey: licenseKey
+        )
+        // Report only a known item name, never its value or storage prefix.
+        let items = LicenseCache.Key.clearedOnReset + [LicenseCache.Key.lastSeenTimestamp]
+        if let key = items.first(where: cache.failedReadKeys.contains) {
+            eventBus.emit(.licenseStorageUnavailable, ["key": key])
+        }
+        eventBus.emit(.validationOfflineFailed, ["code": "cache_error"])
+    }
+}
+
+extension ValidationResponse {
+    /// Both codes have been returned for unreadable local state. Neither
+    /// constitutes a persisted decision about the customer's license.
+    var reportsUnavailableStorage: Bool {
+        !valid && (code == "cache_error" || code == "license_storage_unavailable")
     }
 }

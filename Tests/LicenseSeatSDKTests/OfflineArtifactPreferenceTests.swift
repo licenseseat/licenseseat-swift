@@ -1168,3 +1168,102 @@ private final class EventRecorder {
 
     var names: [String] { events.map(\.0) }
 }
+
+// Both artifact formats exercise the real cached verification paths.
+// A locked item must not be interpreted as a missing or invalid grant.
+extension OfflineArtifactPreferenceTests {
+    func testProtectedReadAndUnlockForEachSingleArtifact() async throws {
+        await sdk.waitForInitialization()
+        for item in [LicenseCache.Key.machineFile, LicenseCache.Key.offlineToken] {
+            sdk.cache.clearMachineFile()
+            sdk.cache.clearOfflineToken()
+            if item == LicenseCache.Key.machineFile {
+                XCTAssertTrue(sdk.cache.setMachineFile(try Self.machineFile("valid")))
+            } else {
+                XCTAssertTrue(sdk.cache.setOfflineToken(try signedToken()))
+                XCTAssertTrue(sdk.cache.setPublicKey(Self.tokenKeyId, tokenPublicKey))
+            }
+            for key in [item, LicenseCache.Key.publicKeys, LicenseCache.Key.lastSeenTimestamp] {
+                let label = "\(item), locked \(key)"
+                sdk.cache.simulatedReadFailures = [key]
+                let local = await sdk.quickVerifyCachedOfflineLocal()
+                XCTAssertEqual(local?.valid, false, label)
+                XCTAssertEqual(local?.code, "cache_error", label)
+                let explicit = await sdk.verifyCachedOffline()
+                XCTAssertFalse(explicit.valid, label)
+                XCTAssertEqual(explicit.code, "cache_error", label)
+                sdk.cache.simulatedReadFailures = []
+                let unlocked = await sdk.verifyCachedOffline()
+                XCTAssertTrue(unlocked.valid, label)
+                XCTAssertFalse(sdk.cache.failedReadKeys.contains(key), label)
+            }
+        }
+    }
+
+    func testDecisionReadFailureDuringRestoreIsReportedAndClearsOnUnlock() async throws {
+        await sdk.waitForInitialization()
+        XCTAssertTrue(sdk.cache.setMachineFile(try Self.machineFile("valid")))
+        reconfigure(legacyOfflineTokensEnabled: true)
+        await sdk.waitForInitialization()
+        XCTAssertEqual(sdk.currentTrustedLicenseSource, .signedOfflineArtifact)
+        sdk.cache.simulatedReadFailureCounts = [LicenseCache.Key.authoritativeDenial: 1]
+        let result = await sdk.restoreLicense()
+        guard case .pending = result.status else { return XCTFail("Expected pending") }
+        XCTAssertFalse(result.restored)
+        XCTAssertEqual(result.error as? LicenseSeatError, .cacheError)
+        let retry = await sdk.restoreLicense()
+        XCTAssertTrue(retry.restored)
+        XCTAssertNil(retry.error)
+    }
+
+    func testTransientStorageFailureDuringFallbackDoesNotReplaceTheSavedDecision() async throws {
+        await sdk.waitForInitialization()
+        XCTAssertTrue(sdk.cache.setMachineFile(try Self.machineFile("valid")))
+        let first = await sdk.verifyCachedOffline()
+        XCTAssertTrue(first.valid)
+        XCTAssertTrue(sdk.cache.updateValidation(first))
+        sdk.recordRuntimeTrust(.signedOfflineArtifact)
+        sdk.cache.simulatedReadFailures = [LicenseCache.Key.machineFile]
+        do {
+            _ = try await sdk.validate(licenseKey: Self.fixture.licenseKey)
+            XCTFail("Expected failure")
+        } catch {
+            XCTAssertEqual(error as? LicenseSeatError, .cacheError)
+        }
+        let snapshot = sdk.stateSnapshot()
+        guard case .pending = snapshot.status else { return XCTFail("Expected pending") }
+        XCTAssertTrue(snapshot.licenseStorageUnavailable)
+        XCTAssertTrue(snapshot.activeEntitlements.isEmpty)
+        XCTAssertTrue(snapshot.validation?.valid == true)
+        XCTAssertNil(sdk.currentTrustedLicense)
+        XCTAssertFalse(sdk.checkEntitlement("pro").active)
+        sdk.cache.simulatedReadFailures = []
+        let retry = try await sdk.validate(licenseKey: Self.fixture.licenseKey)
+        XCTAssertTrue(retry.valid)
+        XCTAssertFalse(sdk.stateSnapshot().licenseStorageUnavailable)
+        XCTAssertNotNil(sdk.currentTrustedLicense)
+    }
+}
+
+extension OfflineArtifactPreferenceTests {
+    func testSettledOfflineSnapshotKeepsItsActivationAcrossRelock() async throws {
+        await sdk.waitForInitialization()
+        XCTAssertTrue(sdk.cache.setMachineFile(try Self.machineFile("valid")))
+        reconfigure(legacyOfflineTokensEnabled: true)
+        await sdk.waitForInitialization()
+        let key = LicenseCache.Key.license
+        sdk.cache.simulatedReadFailureDelays = [key: 1]
+        sdk.cache.simulatedReadFailureCounts = [key: 1]
+        let first = sdk.stateSnapshot()
+        guard case .offlineValid = first.status else { return XCTFail("Expected signed offline access") }
+        XCTAssertEqual(first.trustedSource, .signedOfflineArtifact)
+        XCTAssertNotNil(first.license)
+        let locked = sdk.stateSnapshot()
+        guard case .pending = locked.status else { return XCTFail("Expected pending on next read") }
+        XCTAssertTrue(locked.licenseStorageUnavailable)
+        XCTAssertTrue(locked.license == nil && locked.validation == nil && locked.trustedSource == nil)
+        let recovered = sdk.stateSnapshot()
+        XCTAssertEqual(recovered.trustedSource, .signedOfflineArtifact)
+        guard case .offlineValid = recovered.status else { return XCTFail("Expected recovery") }
+    }
+}

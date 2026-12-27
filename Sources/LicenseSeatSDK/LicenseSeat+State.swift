@@ -20,7 +20,7 @@ public extension LicenseSeat {
         }
         // An authoritative denial outranks whatever the cache last recorded
         // (it may have failed to persist, or a rollback launch overwrote it).
-        if authoritativeDenialApplies() {
+        if authoritativeRefusal(for: license) != nil {
             return EntitlementStatus(active: false, reason: .noLicense, expiresAt: nil, entitlement: nil)
         }
         if lastOfflineValidation?.valid == false,
@@ -29,7 +29,7 @@ public extension LicenseSeat {
         }
         guard
               let validation = license.validation,
-              validation.valid, !decisionExpired(validation) else {
+              validation.valid, !decisionExpired(validation, for: license) else {
             return EntitlementStatus(active: false, reason: .noLicense, expiresAt: nil, entitlement: nil)
         }
 
@@ -55,43 +55,46 @@ public extension LicenseSeat {
     /// Get current license status
     /// - Returns: Current status of the license
     func getStatus() -> LicenseStatus {
-        guard let license = cache.getLicense() else {
-            if isLicenseStorageUnavailable {
-                // Unknown, not inactive: the activation may well exist.
-                return .pending(message: "License storage is temporarily unavailable")
-            }
-            return .inactive(message: "No license activated")
+        licenseStatus(for: cache.getLicense())
+    }
+
+    /// Keep the decision, expiry and displayed details bound to one read.
+    internal func licenseStatus(for license: License?) -> LicenseStatus {
+        guard let license else {
+            return isLicenseStorageUnavailable
+                ? Self.storageUnavailableStatus
+                : .inactive(message: "No license activated")
         }
 
-        if let refusal = authoritativeRefusal() {
-            if refusal.code == "license_storage_unavailable" {
-                return .pending(message: refusal.message ?? "License storage is temporarily unavailable")
-            }
-            return .invalid(message: refusal.message ?? refusal.code)
+        if let refusal = authoritativeRefusal(for: license) {
+            return refusal.code == "license_storage_unavailable"
+                ? Self.storageUnavailableStatus
+                : .invalid(message: refusal.message ?? refusal.code)
         }
+
+        let local = lastOfflineValidation?.license.key == license.licenseKey ? lastOfflineValidation : nil
+        if local?.reportsUnavailableStorage == true { return Self.storageUnavailableStatus }
 
         guard let validation = license.validation else {
             return .pending(message: "License pending validation")
         }
 
-        if lastOfflineValidation?.valid == false,
-           lastOfflineValidation?.license.key == license.licenseKey {
-            let message = lastOfflineValidation?.message
-                ?? lastOfflineValidation?.code
-                ?? "Offline license invalid"
+        if let local, !local.valid {
+            let message = local.message ?? local.code ?? "Offline license invalid"
             return .offlineInvalid(message: message)
         }
 
         if !validation.valid {
+            // Older versions could persist a temporary local storage failure.
+            if validation.reportsUnavailableStorage { return Self.storageUnavailableStatus }
             let message = validation.message ?? validation.code ?? "License invalid"
             return .invalid(message: message)
         }
 
-        if decisionExpired(validation) {
-            if lastOfflineValidation?.license.key == license.licenseKey {
-                return .offlineInvalid(message: "Offline authorization expired")
-            }
-            return .invalid(message: "License expired")
+        if decisionExpired(validation, for: license) {
+            return local == nil
+                ? .invalid(message: "License expired")
+                : .offlineInvalid(message: "Offline authorization expired")
         }
 
         let details = LicenseStatusDetails(

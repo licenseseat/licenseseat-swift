@@ -58,6 +58,9 @@ extension LicenseSeat {
         if let cachedKey = cache.getPublicKey(keyId), isValidEd25519PublicKey(cachedKey) {
             publicKey = cachedKey
         } else {
+            if cache.failedReadKeys.contains(LicenseCache.Key.publicKeys) {
+                return makeOfflineValidationResponse(valid: false, code: "cache_error")
+            }
             guard allowNetwork else { return nil }
             do {
                 publicKey = try await getSigningKey(keyId: keyId)

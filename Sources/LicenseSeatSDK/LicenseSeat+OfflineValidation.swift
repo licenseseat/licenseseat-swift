@@ -53,6 +53,9 @@ extension LicenseSeat {
             )
         }
         if let refusal = authoritativeDenialRefusal() { return refusal }
+        guard !isLicenseStorageUnavailable else {
+            return makeOfflineValidationResponse(valid: false, code: "cache_error", expectedLicenseKey: "")
+        }
         let result = await verifyCachedOfflineArtifacts()
         // Re-check after every suspension: a denial may have been recorded
         // while a signing key was being fetched.
@@ -83,6 +86,9 @@ extension LicenseSeat {
         }
         guard config.legacyOfflineTokensEnabled,
               let offlineToken = cache.getOfflineToken() else {
+            if config.legacyOfflineTokensEnabled, cache.failedReadKeys.contains(LicenseCache.Key.offlineToken) {
+                return makeOfflineValidationResponse(valid: false, code: "cache_error")
+            }
             return machineFileFailure
                 ?? makeOfflineValidationResponse(valid: false, code: "no_offline_token")
         }
@@ -130,13 +136,20 @@ extension LicenseSeat {
             }
         }
 
-        guard config.legacyOfflineTokensEnabled,
-              let offlineToken = cache.getOfflineToken(),
-              let publicKey = cache.getPublicKey(offlineToken.token.kid) else {
-            return nil
+        guard config.legacyOfflineTokensEnabled else { return nil }
+        guard let offlineToken = cache.getOfflineToken() else {
+            return unavailableArtifact(LicenseCache.Key.offlineToken)
+        }
+        guard let publicKey = cache.getPublicKey(offlineToken.token.kid) else {
+            return unavailableArtifact(LicenseCache.Key.publicKeys)
         }
 
         return await verifyOfflineTokenAndClaims(offlineToken, publicKeyB64: publicKey)
+    }
+
+    private func unavailableArtifact(_ key: String) -> ValidationResponse? {
+        guard cache.failedReadKeys.contains(key) else { return nil }
+        return makeOfflineValidationResponse(valid: false, code: "cache_error")
     }
 
     /// Verifies an offline token with the protected cached signing key when it
@@ -153,6 +166,9 @@ extension LicenseSeat {
         try validateOfflineEnvelope(offlineToken)
         let keyId = offlineToken.token.kid
         let cachedPublicKey = cache.getPublicKey(keyId)
+        guard !cache.failedReadKeys.contains(LicenseCache.Key.publicKeys) else {
+            throw OfflineVerificationFailure(code: "cache_error")
+        }
         var fetched = false
         var publicKey: String
 

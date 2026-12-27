@@ -84,6 +84,14 @@ public func validate(
 3. **Mock Network Calls** - Use URLProtocol for network testing
 4. **Aim for 80%+ Coverage** - Use `swift test --enable-code-coverage`
 
+On Linux, run `bash Scripts/test-linux.sh` with Swift 6.2.4 and GNU
+`timeout` to match CI. Each test gets a fresh process and a 60-second
+deadline. Set `SWIFT_TEST_TIMEOUT_SECONDS` to change it. A timeout during
+setup, the test body or cleanup fails the run and requests a Swift backtrace
+without registers or images. Check the last test name and its stack before
+rerunning. Only a timeout after the runner has recorded successful assertions
+and cleanup can count as a completed test.
+
 ### Documentation
 
 - Add DocC comments to all public APIs

@@ -94,8 +94,7 @@ extension LicenseSeat {
     /// but the persisted validation itself is an authoritative denial (the
     /// record write failed while the validation write succeeded), a
     /// conservative version-independent denial is synthesized from it.
-    func currentAuthoritativeDecisions() -> AuthoritativeDecisionRecord? {
-        guard let license = cache.getLicense() else { return nil }
+    func currentAuthoritativeDecisions(for license: License) -> AuthoritativeDecisionRecord? {
         if let inMemory = authoritativeDenial, inMemory.matches(license) {
             return inMemory
         }
@@ -129,8 +128,9 @@ extension LicenseSeat {
     }
 
     /// The refusal that applies now, as (code, message), or `nil`.
-    func authoritativeRefusal() -> (code: String, message: String?)? {
-        guard let record = currentAuthoritativeDecisions() else { return nil }
+    func authoritativeRefusal(for activation: License? = nil) -> (code: String, message: String?)? {
+        guard let license = activation ?? cache.getLicense(),
+              let record = currentAuthoritativeDecisions(for: license) else { return nil }
         if let denial = record.denial {
             return (denial.code, denial.message)
         }
@@ -163,7 +163,8 @@ extension LicenseSeat {
         minimum: String? = nil,
         for license: License
     ) -> Bool {
-        var record = currentDecisionsForWriting(license)
+        let previous = currentDecisionsForWriting(license)
+        var record = previous ?? AuthoritativeDecisionRecord(for: license)
         let normalizedCode = code.lowercased()
         if normalizedCode == "version_not_entitled", let version = submittedAppVersion {
             if !record.deniedVersions.contains(where: { Self.sameVersion($0, version) }) {
@@ -183,10 +184,11 @@ extension LicenseSeat {
             record.denial = .init(code: normalizedCode, message: message)
         }
         authoritativeDenial = record
+        authoritativeDenialNeedsReload = previous == nil
         currentOfflineSyncRequestID = nil
         lastOfflineValidation = nil
         recordRuntimeTrust(.failClosedDenial)
-        return cache.setAuthoritativeDenial(record)
+        return previous != nil && cache.setAuthoritativeDenial(record)
     }
 
     /// An authoritative online acceptance for the cached activation. It
@@ -194,7 +196,7 @@ extension LicenseSeat {
     /// server checked — never others, and nothing when no version was sent.
     @discardableResult
     func recordOnlineAcceptance(for license: License) -> Bool {
-        var record = currentDecisionsForWriting(license)
+        guard var record = currentDecisionsForWriting(license) else { return false }
         record.denial = nil
         if let version = submittedAppVersion {
             record.deniedVersions.removeAll { Self.sameVersion($0, version) }
@@ -206,9 +208,11 @@ extension LicenseSeat {
         return cache.setAuthoritativeDenial(record)
     }
 
-    private func currentDecisionsForWriting(_ license: License) -> AuthoritativeDecisionRecord {
-        if let inMemory = authoritativeDenial, inMemory.matches(license) { return inMemory }
+    private func currentDecisionsForWriting(_ license: License) -> AuthoritativeDecisionRecord? {
+        if !authoritativeDenialNeedsReload,
+           let inMemory = authoritativeDenial, inMemory.matches(license) { return inMemory }
         if let persisted = cache.getAuthoritativeDenial(), persisted.matches(license) { return persisted }
+        guard !cache.failedReadKeys.contains(LicenseCache.Key.authoritativeDenial) else { return nil }
         return AuthoritativeDecisionRecord(for: license)
     }
 

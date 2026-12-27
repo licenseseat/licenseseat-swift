@@ -74,11 +74,14 @@ private extension LicenseSeat {
             licenseKey: licenseKey
         )
 
-        let deviceId = options.deviceId ?? cache.getDeviceId()
+        // The fingerprint and response identity must come from the same
+        // read, even when protected storage unlocks during validation.
+        let cached = try readCachedLicense()
+        let deviceId = options.deviceId ?? cached?.deviceId
         if let deviceId {
             try validateFingerprint(deviceId, allowLegacyShortValue: true)
         }
-        let cachedIdentity: CachedLicenseIdentity? = cache.getLicense().flatMap { cachedLicense in
+        let cachedIdentity: CachedLicenseIdentity? = cached.flatMap { cachedLicense in
             guard cachedLicense.licenseKey == licenseKey,
                   deviceId == nil || cachedLicense.deviceId == deviceId else {
                 return nil
@@ -271,6 +274,10 @@ private extension LicenseSeat {
             throw LicenseSeatError.validationFailed(
                 reason: "The cached activation changed during offline validation."
             )
+        }
+        if offlineResult.reportsUnavailableStorage {
+            recordUnavailableOfflineStorage(for: cachedIdentity.licenseKey)
+            throw LicenseSeatError.cacheError
         }
         guard cache.updateValidation(
             offlineResult,
