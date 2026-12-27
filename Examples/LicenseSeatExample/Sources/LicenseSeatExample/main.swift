@@ -1,9 +1,10 @@
+#if canImport(Combine)
 import Combine
-import Darwin
+#endif
 import Foundation
 import LicenseSeat
 
-/// Interactive macOS client that exercises the public 0.4.2 SDK surface.
+/// Interactive client that exercises the public LicenseSeat SDK.
 ///
 /// Required environment variables:
 /// - `LICENSESEAT_API_KEY` (a publishable `pk_...` key)
@@ -29,19 +30,23 @@ struct LicenseSeatExample {
                 ?? LicenseSeatConfig.productionAPIBaseURL,
             apiKey: apiKey,
             productSlug: productSlug,
-            autoValidateInterval: 60,
+            autoValidateInterval: 0, // The menu owns validation after startup.
             heartbeatInterval: 300,
             networkRecheckInterval: 2,
+            telemetryEnabled: false,
             offlineFallbackMode: .networkOnly
         )
         let sdk = LicenseSeat(config: config)
 
+        #if canImport(Combine)
         sdk.statusPublisher
-            .sink { status in
+            .receive(on: DispatchQueue.main)
+            .sink { _ in
                 print("\nLicense status changed:")
-                printStatus(status)
+                printStatus(sdk)
             }
             .store(in: &cancellables)
+        #endif
 
         for event in [
             "activation:success",
@@ -62,11 +67,12 @@ struct LicenseSeatExample {
             }.store(in: &cancellables)
         }
 
-        // Initialization verifies protected cached state asynchronously.
-        try? await Task.sleep(nanoseconds: 100_000_000)
         print("LicenseSeat SDK \(LicenseSeatConfig.sdkVersion)")
-        print("Product: \(productSlug)")
-        printStatus(sdk.getStatus())
+        let restoration = await sdk.restoreLicense()
+        if let error = restoration.error {
+            print("Restore failed: \(LicenseSeatFailure(error).userMessage)")
+        }
+        printStatus(sdk)
 
         await interactiveMenu(sdk: sdk)
     }
@@ -98,7 +104,7 @@ struct LicenseSeatExample {
             case "4":
                 await checkEntitlement(sdk: sdk)
             case "5":
-                printStatus(sdk.getStatus())
+                printStatus(sdk)
             case "6":
                 await deactivateLicense(sdk: sdk)
             case "7":
@@ -121,15 +127,15 @@ struct LicenseSeatExample {
         }
 
         do {
-            let license = try await sdk.activate(
+            _ = try await sdk.activate(
                 licenseKey: key,
                 options: ActivationOptions(
                     metadata: ["integration": "LicenseSeatExample"]
                 )
             )
-            print("Activated \(redactedKey(license.licenseKey)) at \(license.activatedAt).")
+            print("Activated.")
         } catch {
-            print("Activation failed: \(error.localizedDescription)")
+            print("Activation failed: \(LicenseSeatFailure(error).userMessage)")
         }
     }
 
@@ -141,13 +147,13 @@ struct LicenseSeatExample {
 
         do {
             let result = try await sdk.validate(licenseKey: license.licenseKey)
-            print("Valid: \(result.valid)")
-            if let code = result.code { print("Code: \(code)") }
-            if let message = result.message { print("Message: \(message)") }
-            let keys = result.license.activeEntitlements.map(\.key).joined(separator: ", ")
-            print("Active entitlements: \(keys.isEmpty ? "none" : keys)")
+            guard result.valid, let current = sdk.currentTrustedLicense else {
+                print("Validation did not establish access.")
+                return
+            }
+            print("Valid. Active entitlements: \(current.activeEntitlements.count)")
         } catch {
-            print("Validation failed: \(error.localizedDescription)")
+            print("Validation failed: \(LicenseSeatFailure(error).userMessage)")
         }
     }
 
@@ -156,7 +162,7 @@ struct LicenseSeatExample {
             try await sdk.heartbeat()
             print("Heartbeat accepted.")
         } catch {
-            print("Heartbeat failed: \(error.localizedDescription)")
+            print("Heartbeat failed: \(LicenseSeatFailure(error).userMessage)")
         }
     }
 
@@ -166,8 +172,13 @@ struct LicenseSeatExample {
             return
         }
 
+        guard let current = sdk.currentTrustedLicense else {
+            print("Verify the license before checking access.")
+            return
+        }
         let status = sdk.checkEntitlement(key)
-        print("Active: \(status.active)")
+        let active = status.active && current.activeEntitlements.contains { $0.key == key }
+        print("Active: \(active)")
         if let reason = status.reason { print("Reason: \(reason)") }
         if let expiresAt = status.expiresAt { print("Expires: \(expiresAt)") }
     }
@@ -177,45 +188,42 @@ struct LicenseSeatExample {
             try await sdk.deactivate()
             print("License deactivated and local grant state cleared.")
         } catch {
-            print("Deactivation failed: \(error.localizedDescription)")
+            print("Deactivation failed: \(LicenseSeatFailure(error).userMessage)")
         }
     }
 
     private static func checkHealth(sdk: LicenseSeat) async {
         do {
-            let health = try await sdk.healthCheck()
-            print("API status: \(health.status), version: \(health.apiVersion)")
+            _ = try await sdk.healthCheck()
+            print("API health check completed.")
         } catch {
-            print("Health check failed: \(error.localizedDescription)")
+            print("Health check failed: \(LicenseSeatFailure(error).userMessage)")
         }
     }
 
-    private static func printStatus(_ status: LicenseStatus) {
-        switch status {
-        case let .active(details):
-            print("Active: \(redactedKey(details.license)); \(details.entitlements.count) entitlements")
-        case let .offlineValid(details):
-            print("Offline-valid: \(redactedKey(details.license))")
-        case let .inactive(message):
-            print("Inactive: \(message)")
-        case let .invalid(message):
-            print("Invalid: \(message)")
-        case let .pending(message):
-            print("Pending: \(message)")
-        case let .offlineInvalid(message):
-            print("Offline-invalid: \(message)")
+    private static func printStatus(_ sdk: LicenseSeat) {
+        switch sdk.getStatus() {
+        case .active, .offlineValid:
+            guard let current = sdk.currentTrustedLicense else {
+                print("Saved activation needs verification.")
+                return
+            }
+            print("Verified. Active entitlements: \(current.activeEntitlements.count)")
+        case .inactive:
+            print("No active license.")
+        case .invalid:
+            print("License invalid.")
+        case .pending:
+            print("License pending verification.")
+        case .offlineInvalid:
+            print("Offline verification failed.")
         }
-    }
-
-    private static func redactedKey(_ key: String) -> String {
-        String(key.prefix(8)) + "..."
     }
 
     /// Read stdin on a detached task so main-actor timers and URLSession
     /// callbacks continue to run while the CLI waits at a prompt.
     private static func readInput(_ prompt: String) async -> String? {
-        print(prompt, terminator: "")
-        fflush(stdout)
+        FileHandle.standardOutput.write(Data(prompt.utf8))
         return await Task.detached { readLine() }.value
     }
 }

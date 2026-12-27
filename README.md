@@ -119,17 +119,26 @@ the updated `Package.resolved`.
 
 ### 1. Configure the SDK
 
-Configure LicenseSeat once at app launch. The `productSlug` is required for all license operations:
+Configure the shared store once on the main actor. Use the product's
+publishable key and slug. At launch, try to restore the saved activation
+before prompting for a key.
 
 ```swift
 import LicenseSeat
 
-// In your app's initialization (e.g., @main App.init or AppDelegate)
-LicenseSeatStore.shared.configure(
-    apiKey: "YOUR_API_KEY",
-    productSlug: "your-product-slug"
-)
+@MainActor
+func restoreAtLaunch(publishableKey: String, productSlug: String) async -> Bool {
+    let store = LicenseSeatStore.shared
+    store.configure(apiKey: publishableKey, productSlug: productSlug)
+    guard let sdk = store.seat else { return false }
+    let result = await sdk.restoreLicense()
+    return result.restored && sdk.currentTrustedLicense != nil
+}
 ```
+
+A failed restore can mean protected storage is unavailable or validation
+needs a connection. Check `result.error` and `result.status` before asking
+for a new key. Keep the saved activation available for retry.
 
 Offline authorization is enabled by default. A valid cached grant can cover
 a network outage while its time limits and the license terms allow. Use
@@ -138,25 +147,21 @@ to require online validation.
 
 ### 2. Activate a License
 
-When a user enters their license key:
+Activate once when the user enters their license key. Keep keys, device
+identifiers and raw error responses out of logs.
 
 ```swift
-do {
-    let license = try await LicenseSeatStore.shared.activate("USER-LICENSE-KEY")
-    print("Activated: \(license.licenseKey)")
-    print("Device ID: \(license.deviceId)")
-    print("Activation ID: \(license.activationId)")
-} catch {
-    // One classification over every error type the SDK throws
-    // (APIError, LicenseSeatError, URLError, CancellationError, ...).
-    let failure = LicenseSeatFailure(error)
-    switch failure.category {
-    case .invalidLicenseKey, .seatLimitReached, .licenseNotUsable:
-        showActivationError(failure.userMessage, failure.recoverySuggestion)
-    case _ where failure.isRetryable:
-        showRetryBanner(failure.userMessage)
-    default:
-        showActivationError(failure.userMessage, failure.recoverySuggestion)
+@MainActor
+func activate(_ licenseKey: String) async -> Bool {
+    let store = LicenseSeatStore.shared
+    do {
+        try await store.activate(licenseKey)
+        return store.seat?.currentTrustedLicense != nil
+    } catch {
+        let failure = LicenseSeatFailure(error)
+        print(failure.userMessage)
+        if failure.isRetryable { print("Try again later.") }
+        return false
     }
 }
 ```
@@ -168,27 +173,32 @@ types, so existing `catch let error as APIError` ladders keep working.
 
 ### 3. Check License Status
 
+Status can reflect a previous launch. Use `currentTrustedLicense` for
+access at the point of use. `isLicenseStateTrusted` can also be true for
+a verified denial.
+
 ```swift
-switch LicenseSeatStore.shared.status {
-case .active(let details):
-    print("Licensed! Device: \(details.device)")
-case .offlineValid:
-    print("Valid offline now")
-case .inactive(let message):
-    print("No license activated: \(message)")
-case .invalid(let message):
-    print("Invalid: \(message)")
-case .pending(let message):
-    print("Validating: \(message)")
-case .offlineInvalid(let message):
-    print("Offline validation failed: \(message)")
+@MainActor
+func statusLabel() -> String {
+    let store = LicenseSeatStore.shared
+    switch store.status {
+    case .active, .offlineValid:
+        return store.seat?.currentTrustedLicense == nil ? "Needs verification" : "Verified"
+    case .inactive: return "No active license"
+    case .invalid: return "License invalid"
+    case .pending: return "Waiting for verification"
+    case .offlineInvalid: return "Offline verification failed"
+    }
 }
 ```
 
 ### 4. Deactivate
 
 ```swift
-try await LicenseSeatStore.shared.deactivate()
+@MainActor
+func releaseSeat() async throws {
+    try await LicenseSeatStore.shared.deactivate()
+}
 ```
 
 If the seat was already released, HTTP 404 with `activation_not_found` completes
@@ -201,49 +211,64 @@ A delayed response cannot remove a newer activation.
 
 ## SwiftUI Integration
 
-LicenseSeat provides property wrappers for reactive SwiftUI apps:
+Use the wrappers to drive the UI and check access again when a feature
+runs. This example uses SwiftUI's `task` modifier (iOS 15 or macOS 12).
 
 ```swift
 import SwiftUI
 import LicenseSeat
 
 @main
+@MainActor
 struct MyApp: App {
     init() {
         LicenseSeatStore.shared.configure(
-            apiKey: ProcessInfo.processInfo.environment["LICENSESEAT_API_KEY"] ?? "",
+            apiKey: "YOUR_PUBLISHABLE_KEY",
             productSlug: "my-app"
         )
     }
 
     var body: some Scene {
-        WindowGroup {
-            ContentView()
-        }
+        WindowGroup { ContentView() }
     }
 }
 
+@MainActor
 struct ContentView: View {
-    @LicenseState private var status           // Auto-updates on license changes
-    @EntitlementState("pro") private var hasPro // Feature flag
+    @LicenseState private var status
+    @EntitlementState("pro") private var hasPro
+    @State private var restoring = true
 
     var body: some View {
-        switch status {
-        case .active, .offlineValid:
-            MainAppView()
-                .environment(\.proEnabled, hasPro)
-        case .inactive:
-            ActivationView()
-        case .invalid(let message):
-            ErrorView(message: message)
-        case .pending:
-            ProgressView("Validating...")
-        case .offlineInvalid:
-            ExpiredView()
+        Group {
+            if restoring {
+                ProgressView("Checking license…")
+            } else {
+                switch status {
+                case .active, .offlineValid:
+                    if let license = LicenseSeatStore.shared.seat?.currentTrustedLicense {
+                        let pro = hasPro && license.activeEntitlements.contains { $0.key == "pro" }
+                        Text(pro ? "Pro" : "Standard")
+                    } else {
+                        Text("License needs verification.")
+                    }
+                case .inactive:
+                    ActivationView()
+                case .invalid:
+                    Text("This license is unavailable.")
+                case .pending, .offlineInvalid:
+                    Text("Check your connection and unlock storage, then retry.")
+                }
+            }
+        }
+        .task {
+            _ = await LicenseSeatStore.shared.seat?.restoreLicense()
+            restoring = false
         }
     }
 }
 
+@MainActor
 struct ActivationView: View {
     @State private var licenseKey = ""
     @State private var isLoading = false
@@ -251,7 +276,7 @@ struct ActivationView: View {
 
     var body: some View {
         Form {
-            TextField("License Key", text: $licenseKey)
+            SecureField("License Key", text: $licenseKey)
 
             Button("Activate") {
                 Task {
@@ -259,10 +284,9 @@ struct ActivationView: View {
                     defer { isLoading = false }
                     do {
                         try await LicenseSeatStore.shared.activate(licenseKey)
-                    } catch let apiError as APIError {
-                        self.error = apiError.message
+                        licenseKey = ""
                     } catch {
-                        self.error = error.localizedDescription
+                        self.error = LicenseSeatFailure(error).userMessage
                     }
                 }
             }
@@ -286,36 +310,34 @@ Use Combine publishers for reactive updates in traditional UI frameworks:
 import LicenseSeat
 import Combine
 
-class LicenseManager: ObservableObject {
-    @Published var isLicensed = false
-    @Published var hasProFeatures = false
+@MainActor
+final class LicenseManager: ObservableObject {
+    @Published private(set) var isLicensed = false
+    @Published private(set) var hasProFeatures = false
 
     private var cancellables = Set<AnyCancellable>()
 
     init() {
-        LicenseSeatStore.shared.configure(
-            apiKey: "YOUR_API_KEY",
-            productSlug: "your-product"
-        )
+        let store = LicenseSeatStore.shared
+        store.configure(apiKey: "YOUR_PUBLISHABLE_KEY", productSlug: "your-product")
 
-        // React to license status changes
-        LicenseSeatStore.shared.$status
+        store.$status
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] status in
-                switch status {
-                case .active, .offlineValid:
-                    self?.isLicensed = true
-                default:
-                    self?.isLicensed = false
-                }
-            }
+            .sink { [weak self] _ in self?.refreshUI() }
             .store(in: &cancellables)
 
-        // Monitor specific entitlements
-        LicenseSeatStore.shared.entitlementPublisher(for: "pro-features")
-            .map { $0.active }
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$hasProFeatures)
+        Task { [weak self] in
+            _ = await store.seat?.restoreLicense()
+            self?.refreshUI()
+        }
+    }
+
+    private func refreshUI() {
+        let store = LicenseSeatStore.shared
+        let current = store.seat?.currentTrustedLicense
+        isLicensed = current != nil
+        hasProFeatures = store.entitlement("pro").active
+            && current?.activeEntitlements.contains { $0.key == "pro" } == true
     }
 
     func activate(_ key: String) async throws {
@@ -334,89 +356,62 @@ class LicenseManager: ObservableObject {
 
 ### Custom Configuration
 
-For full control, create an instance with custom configuration:
+For direct access, create one client and use it throughout your app.
+This is an alternative to configuring the shared store. If you already
+configured the store, use `LicenseSeatStore.shared.seat`.
 
 ```swift
-let config = LicenseSeatConfig(
-    apiBaseUrl: "https://licenseseat.com/api/v1",  // v1 API endpoint
-    apiKey: "YOUR_API_KEY",
-    productSlug: "your-product",                   // Required for all operations
-    storagePrefix: "myapp_",
-    autoValidateInterval: 3600,                    // Re-validate every hour
-    maxRetries: 3,
-    retryDelay: 1,
-    offlineFallbackMode: .networkOnly,             // Offline fallback strategy
-    maxOfflineDays: 7,                             // Cap grants at 7 days
-    maxClockSkewMs: 300000,                        // 5-minute clock tolerance
-    debug: true
-)
-
-let licenseSeat = LicenseSeat(config: config)
-
-// Use instance methods
-let license = try await licenseSeat.activate(
-    licenseKey: "USER-KEY",
-    options: ActivationOptions(
-        deviceId: "custom-device-id",
-        deviceName: "User's MacBook Pro",
-        metadata: ["version": "2.0.0", "environment": "production"]
+@MainActor
+func makeClient(publishableKey: String, appVersion: String) -> LicenseSeat {
+    let config = LicenseSeatConfig(
+        apiKey: publishableKey,
+        productSlug: "your-product",
+        storagePrefix: "myapp_",
+        autoValidateInterval: 3600,
+        maxRetries: 3,
+        retryDelay: 1,
+        telemetryEnabled: false,
+        softwareVersion: appVersion,
+        offlineFallbackMode: .networkOnly,
+        maxOfflineDays: 7,
+        maxClockSkewMs: 300000
     )
-)
-
-// Access activation details
-print("License Key: \(license.licenseKey)")
-print("Device ID: \(license.deviceId)")
-print("Activation ID: \(license.activationId)")
-print("Activated At: \(license.activatedAt)")
+    return LicenseSeat(config: config)
+}
 ```
 
 ### Manual Validation
 
+Use the saved key for the current activation. A completed request can
+still carry a denial. Check `valid` before using the response.
+
 ```swift
-let result = try await licenseSeat.validate(licenseKey: license.licenseKey)
-
-if result.valid {
-    print("License is valid")
-    print("Plan: \(result.license.planKey)")
-    print("Status: \(result.license.status)")
-
-    // Check entitlements from validation
-    for entitlement in result.license.activeEntitlements {
-        print("Entitlement: \(entitlement.key)")
-        if let expiresAt = entitlement.expiresAt {
-            print("  Expires: \(expiresAt)")
-        }
-    }
-} else {
-    print("License invalid: \(result.code ?? "unknown")")
-    print("Message: \(result.message ?? "")")
+@MainActor
+func validateCurrentLicense(using sdk: LicenseSeat) async throws -> Bool {
+    guard let license = sdk.currentLicense() else { return false }
+    let result = try await sdk.validate(licenseKey: license.licenseKey)
+    return result.valid && sdk.currentTrustedLicense != nil
 }
 ```
 
 ### Restoring and Inspecting State
 
 ```swift
-// A verified local grant can complete restoration before online validation.
-// Check restore.error for any failure.
-let restore = await licenseSeat.restoreLicense()
-if restore.restored { unlockApp() }
-
-// One consistent, typed view of everything the SDK knows right now.
-let snapshot = licenseSeat.stateSnapshot()
-snapshot.status              // same as getStatus()
-snapshot.trustedSource       // .onlineResponse / .signedOfflineArtifact / .failClosedDenial / nil
-snapshot.activeEntitlements  // unexpired, and only when the status grants access
-
-// Persisted state from a previous launch is reported by getStatus() but is
-// not *trusted* until this process re-establishes it.
-licenseSeat.isLicenseStateTrusted
-licenseSeat.currentTrustedLicense        // LicenseResponse established by this process
-licenseSeat.currentTrustedLicenseSource
-
-// The last heartbeat and health-check outcomes in this process.
-licenseSeat.lastHeartbeatResponse; licenseSeat.lastHeartbeatError
-licenseSeat.lastHealthResponse; licenseSeat.lastHealthError
+@MainActor
+func restore(using sdk: LicenseSeat) async -> Bool {
+    let result = await sdk.restoreLicense()
+    let snapshot = sdk.stateSnapshot()
+    guard !snapshot.licenseStorageUnavailable else { return false }
+    return result.restored && sdk.currentTrustedLicense != nil
+}
 ```
+
+A verified local grant can complete restoration before online validation.
+`stateSnapshot()` includes the display status, persisted activation and the
+source of the decision (`onlineResponse`, `signedOfflineArtifact`,
+`failClosedDenial` or `nil`). For diagnostics use `lastHeartbeatResponse`,
+`lastHeartbeatError`, `lastHealthResponse` and `lastHealthError` without
+logging their raw contents.
 
 ---
 
@@ -451,6 +446,9 @@ licenseSeat.lastHealthResponse; licenseSeat.lastHealthError
 ### Environment-Based Configuration
 
 ```swift
+import Foundation
+
+@MainActor
 struct AppConfiguration {
     static func configureLicenseSeat() {
         let apiKey = ProcessInfo.processInfo.environment["LICENSESEAT_API_KEY"] ?? ""
@@ -461,7 +459,6 @@ struct AppConfiguration {
             apiKey: apiKey,
             productSlug: productSlug
         ) { config in
-            config.debug = true
             config.autoValidateInterval = 60 // Frequent validation in debug
         }
         #else
@@ -482,45 +479,33 @@ struct AppConfiguration {
 
 ## Entitlements
 
-Check feature access based on license entitlements:
+Check the current decision and the entitlement at the point of use.
+A saved entitlement alone can describe a previous launch.
 
 ```swift
-let status = LicenseSeatStore.shared.entitlement("premium-features")
-
-switch status.reason {
-case nil where status.active:
-    enablePremiumFeatures()
-case .expired:
-    showRenewalPrompt(expiresAt: status.expiresAt)
-case .notFound:
-    showUpgradePrompt()
-case .noLicense:
-    showActivationPrompt()
-default:
-    disablePremiumFeatures()
-}
-
-// Access entitlement details
-if let entitlement = status.entitlement {
-    print("Entitlement key: \(entitlement.key)")
-    if let metadata = entitlement.metadata {
-        print("Metadata: \(metadata)")
-    }
+@MainActor
+func canUse(_ key: String) -> Bool {
+    let store = LicenseSeatStore.shared
+    guard let license = store.seat?.currentTrustedLicense else { return false }
+    return store.entitlement(key).active
+        && license.activeEntitlements.contains { $0.key == key }
 }
 ```
 
 ### Reactive Entitlement Monitoring
 
+Keep the returned subscription alive. Use the `canUse` helper above to
+recheck access when the UI refreshes.
+
 ```swift
-LicenseSeatStore.shared.entitlementPublisher(for: "api-access")
-    .receive(on: DispatchQueue.main)
-    .sink { status in
-        apiAccessEnabled = status.active
-        if let expiresAt = status.expiresAt {
-            scheduleExpirationWarning(at: expiresAt)
-        }
-    }
-    .store(in: &cancellables)
+import Combine
+
+@MainActor
+func observeAccess(_ update: @escaping (Bool) -> Void) -> AnyCancellable {
+    LicenseSeatStore.shared.entitlementPublisher(for: "api-access")
+        .receive(on: DispatchQueue.main)
+        .sink { _ in update(canUse("api-access")) }
+}
 ```
 
 ---
@@ -896,7 +881,7 @@ cancellable.cancel()
 
 // Or use Combine publishers
 licenseSeat.eventPublisher
-    .filter { $0.name.hasPrefix("validation:") }
+    .receive(on: DispatchQueue.main)
     .sink { event in
         switch event.name {
         case "validation:success":
@@ -1155,20 +1140,18 @@ See Apple's [privacy manifest guidance](https://developer.apple.com/documentatio
 
 ## Example App
 
-An interactive CLI example is included for testing the SDK:
+Set `LICENSESEAT_API_KEY` to a test product's publishable key and
+`LICENSESEAT_PRODUCT_SLUG` to its slug. Set `LICENSESEAT_API_URL` to
+override the production v1 endpoint before running the example.
 
 ```bash
 # From the repository root
 swift run --package-path Examples/LicenseSeatExample
-
-# Or with custom environment
-export LICENSESEAT_API_URL=https://licenseseat.com/api/v1
-export LICENSESEAT_API_KEY=pk_test_123
-export LICENSESEAT_PRODUCT_SLUG=my-app
-swift run --package-path Examples/LicenseSeatExample
 ```
 
-The CLI lets you test activation, validation, entitlements, and deactivation interactively.
+The CLI awaits restoration before displaying its menu. Use the menu for
+subsequent manual validation. Heartbeats are separate. Use test data
+only, as terminal input can be visible.
 
 ---
 
@@ -1410,17 +1393,16 @@ config.offlineTokenRefreshInterval = 259200
 
 ### Error Handling
 
-```swift
-// Before (v0.x)
-catch let error as APIError {
-    print(error.reasonCode)
-}
+Use `APIError.code` in place of the old `reasonCode`. Use
+`LicenseSeatFailure` to display a message without exposing the server
+response.
 
-// Current
-catch let error as APIError {
-    print(error.code)     // Error code from error.code
-    print(error.message)  // Error message from error.message
-    print(error.details)  // Optional additional details
+```swift
+func activationMessage(for error: Error) -> String {
+    if let apiError = error as? APIError, apiError.code == "seat_limit_exceeded" {
+        return "Release a seat on another device first."
+    }
+    return LicenseSeatFailure(error).userMessage
 }
 ```
 

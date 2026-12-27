@@ -55,6 +55,25 @@ jobs:
       - name: Build
         run: swift build -v
 
+      - name: Check iOS 13 and tvOS 13 API availability
+        if: matrix.xcode == '16.2'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Check the package's minimum OS versions without an app, simulator or signing.
+          sources=()
+          while IFS= read -r -d '' source; do
+            sources+=("$source")
+          done < <(git ls-files -z -- 'Sources/LicenseSeatSDK/*.swift')
+          check_sdk() {
+            local sdk="$1" target="$2"
+            xcrun --sdk "$sdk" swiftc -swift-version 5 -typecheck -parse-as-library \
+              -module-name LicenseSeat -D SWIFT_PACKAGE -target "$target" \
+              -sdk "$(xcrun --sdk "$sdk" --show-sdk-path)" "${sources[@]}"
+          }
+          check_sdk iphoneos arm64-apple-ios13.0
+          check_sdk appletvos arm64-apple-tvos13.0
+
       - name: Run tests
         if: matrix.xcode != '16.2'
         run: swift test -v
