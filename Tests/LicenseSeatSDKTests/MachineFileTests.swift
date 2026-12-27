@@ -510,6 +510,37 @@ final class MachineFileTests: LicenseSeatTestCase {
 
     // MARK: - Checkout
 
+    func testImmediateCheckoutTakesPrecedenceOverQueuedActivationRefresh() async throws {
+        await sdk.waitForInitialization()
+        let response = try Self.responseData("valid")
+        var requests: [[String: Any]] = []
+        MockURLProtocol.requestHandler = { request in
+            guard request.url?.path.hasSuffix("/machine-file") == true else {
+                throw URLError(.unsupportedURL)
+            }
+            requests.append(MockURLProtocol.jsonBody(for: request))
+            let ok = HTTPURLResponse(
+                url: request.url!, statusCode: 201, httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (ok, response)
+        }
+
+        // Activation queues the default refresh on this actor before returning.
+        // A caller can then immediately ask for a different offline window.
+        sdk.startOfflineAssetSync()
+        let file = try await sdk.checkoutMachineFile(
+            licenseKey: Self.fixture.licenseKey,
+            options: MachineFileCheckoutOptions(ttlDays: 5, gracePeriodDays: 2)
+        )
+        await sdk.offlineSyncTask?.value
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertEqual(requests.first?["ttl"] as? Int, 5)
+        XCTAssertEqual(requests.first?["grace_period"] as? Int, 2)
+        XCTAssertEqual(sdk.currentMachineFile, file)
+        XCTAssertNil(sdk.currentOfflineSyncRequestID)
+    }
+
     func testCheckoutVerifiesAndCachesTheArtifact() async throws {
         let responseData = try Self.responseData("valid")
         var observedPaths: [String] = []
@@ -746,6 +777,28 @@ final class MachineFileTests: LicenseSeatTestCase {
             machineFile: MachineFile(certificate: lines.joined(separator: "\n")),
             publicKeyB64: Base64URL.encode(signingKey.publicKey.rawRepresentation)
         )
+    }
+
+    func testRunningMachineFileHonoursOnlyTheSignedGracePeriod() async throws {
+        let now = Int(Date().timeIntervalSince1970)
+        let clock = ManualClockSource(wall: Double(now))
+        sdk.authorizationClock = clock.makeClock()
+        let artifact = try makeSyntheticMachineFile(
+            keyId: Self.fixture.keyId, iat: now - 120, exp: now + 60, gracePeriod: 300
+        )
+        cacheFixtureIdentity(on: sdk, publicKey: artifact.publicKeyB64)
+        XCTAssertTrue(sdk.cache.setMachineFile(artifact.machineFile))
+        let verified = await sdk.verifyCachedMachineFileForAuthorization(artifact.machineFile, allowNetwork: false)
+        let response = try XCTUnwrap(verified)
+        XCTAssertTrue(response.valid, response.code ?? "")
+        XCTAssertTrue(sdk.cache.updateValidation(response, markValidatedOnline: false))
+        sdk.recordOfflineRuntimeTrust(response)
+        sdk.lastOfflineValidation = response
+        clock.elapse(359)
+        XCTAssertNotNil(sdk.currentTrustedLicense)
+        clock.elapse(1)
+        XCTAssertNil(sdk.currentTrustedLicense)
+        guard case .offlineInvalid = sdk.getStatus() else { return XCTFail("Signed grace outlived its deadline") }
     }
 
     func testSignedGracePeriodExtendsAnExpiredArtifact() async throws {

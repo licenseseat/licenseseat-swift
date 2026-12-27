@@ -62,6 +62,7 @@ final class LicenseCache {
     /// Keys whose protected reads fail, as a locked or unavailable Keychain
     /// would. Always empty in production.
     var simulatedReadFailures: Set<String> = []
+    var simulatedLegacyReadFailures: Set<String> = []
 
     /// Keys whose next N protected reads fail, then succeed (a Keychain that
     /// unlocks mid-operation). Always empty in production.
@@ -80,9 +81,12 @@ final class LicenseCache {
     }
 
     /// Read a protected item, distinguishing absence from a read failure.
-    func readProtectedOutcome(forKey key: String) -> ProtectedReadOutcome {
+    func readProtectedOutcome(forKey key: String, legacy: Bool = false) -> ProtectedReadOutcome {
         let outcome: ProtectedReadOutcome
-        if simulatedReadFailures.contains(key) {
+        if legacy {
+            outcome = simulatedLegacyReadFailures.contains(key)
+                ? .failed : platformReadLegacyProtectedOutcome(forKey: key)
+        } else if simulatedReadFailures.contains(key) {
             outcome = .failed
         } else if let remaining = simulatedReadFailureCounts[key], remaining > 0 {
             simulatedReadFailureCounts[key] = remaining - 1
@@ -101,14 +105,20 @@ final class LicenseCache {
     /// Whether the cached activation exists but cannot be read right now
     /// (fresh read; absence is not a failure).
     func licenseIsUnreadable() -> Bool {
-        if case .failed = readProtectedOutcome(forKey: Key.license) { return true }
-        return false
+        switch readProtectedOutcome(forKey: Key.license) {
+        case .failed: return true
+        case .found: return false
+        case .notFound:
+            if case .failed = readProtectedOutcome(forKey: Key.license, legacy: true) { return true }
+            return false
+        }
     }
 
     /// Whether the rollback watermark exists but cannot be read right now
     /// (fresh read; absence is not a failure).
     func lastSeenTimestampIsUnreadable() -> Bool {
         if case .failed = readProtectedOutcome(forKey: Key.lastSeenTimestamp) { return true }
+        if case .failed = readProtectedOutcome(forKey: Key.lastSeenTimestamp, legacy: true) { return true }
         return false
     }
 
@@ -312,9 +322,17 @@ final class LicenseCache {
             break
         }
 
-        let legacyData = readLegacyProtectedData(forKey: key)
-            ?? legacyPrefixed(key).flatMap { userDefaults.data(forKey: $0) }
-            ?? boundedLegacyFileData(at: legacyFileURL)
+        let legacyData: Data?
+        switch readProtectedOutcome(forKey: key, legacy: true) {
+        case .failed:
+            // A locked legacy entry may be newer than plaintext recovery data.
+            return nil
+        case .found(let data):
+            legacyData = data
+        case .notFound:
+            legacyData = legacyPrefixed(key).flatMap { userDefaults.data(forKey: $0) }
+                ?? boundedLegacyFileData(at: legacyFileURL)
+        }
         guard let legacyData,
               legacyData.count <= Self.maxCacheBytes else {
             return nil
@@ -378,7 +396,18 @@ final class LicenseCache {
     }
 
     func platformReadProtectedOutcome(forKey key: String) -> ProtectedReadOutcome {
-        var query = keychainQuery(forKey: key)
+        keychainRead(keychainQuery(forKey: key), key: key, operation: "read")
+    }
+
+    func platformReadLegacyProtectedOutcome(forKey key: String) -> ProtectedReadOutcome {
+        guard let query = legacyKeychainQuery(forKey: key) else { return .notFound }
+        return keychainRead(query, key: key, operation: "read legacy")
+    }
+
+    private func keychainRead(
+        _ baseQuery: [CFString: Any], key: String, operation: String
+    ) -> ProtectedReadOutcome {
+        var query = baseQuery
         query[kSecReturnData] = true
         query[kSecMatchLimit] = kSecMatchLimitOne
 
@@ -392,22 +421,9 @@ final class LicenseCache {
             return .notFound
         default:
             // errSecInteractionNotAllowed (locked), errSecAuthFailed, …
-            logKeychainFailure(status, operation: "read", key: key)
+            logKeychainFailure(status, operation: operation, key: key)
             return .failed
         }
-    }
-
-    func readLegacyProtectedData(forKey key: String) -> Data? {
-        guard var query = legacyKeychainQuery(forKey: key) else {
-            return nil
-        }
-        query[kSecReturnData] = true
-        query[kSecMatchLimit] = kSecMatchLimitOne
-
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess else { return nil }
-        return result as? Data
     }
 
     @discardableResult
@@ -464,26 +480,37 @@ final class LicenseCache {
         userDefaults.data(forKey: prefixed(key)).map(ProtectedReadOutcome.found) ?? .notFound
     }
 
-    func readLegacyProtectedData(forKey key: String) -> Data? {
-        guard let legacyKey = legacyPrefixed(key) else { return nil }
-        return userDefaults.data(forKey: legacyKey)
+    func platformReadLegacyProtectedOutcome(forKey key: String) -> ProtectedReadOutcome {
+        guard let legacyKey = legacyPrefixed(key) else { return .notFound }
+        return userDefaults.data(forKey: legacyKey).map(ProtectedReadOutcome.found) ?? .notFound
     }
 
     @discardableResult
     func storeProtectedData(_ data: Data, forKey key: String) -> Bool {
         guard data.count <= Self.maxCacheBytes,
               !simulatedWriteFailures.contains(key) else { return false }
-        userDefaults.set(data, forKey: prefixed(key))
+        // Corelibs Foundation can keep these writes in process memory until
+        // the program exits. Do not report a grant ready before it can be
+        // read on the next launch, even for a short-lived client.
+        let account = prefixed(key)
+        let previous = userDefaults.data(forKey: account)
+        userDefaults.set(data, forKey: account)
+        guard userDefaults.synchronize() else {
+            userDefaults.set(previous, forKey: account)
+            return false
+        }
         return true
     }
 
     func deleteProtectedData(forKey key: String) {
         userDefaults.removeObject(forKey: prefixed(key))
+        userDefaults.synchronize()
     }
 
     func deleteLegacyProtectedData(forKey key: String) {
-        guard let legacyKey = legacyPrefixed(key) else { return }
+        guard let legacyKey = legacyPrefixed(key), userDefaults.object(forKey: legacyKey) != nil else { return }
         userDefaults.removeObject(forKey: legacyKey)
+        userDefaults.synchronize()
     }
     #endif
 }

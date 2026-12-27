@@ -7,6 +7,19 @@
 
 import Foundation
 
+extension DeactivationResponse {
+    // Error decoding normally picks the first available code. Releasing a
+    // cached seat requires a single unambiguous response from this endpoint.
+    static func hasConflictingErrors(_ body: [String: Any]) -> Bool {
+        guard body["error"] != nil || body["errors"] != nil else { return false }
+        if let errors = body["errors"],
+           body["error"] != nil || (errors as? [Any])?.count != 1 {
+            return true
+        }
+        return ["code", "message", "activation_id", "deactivated_at"].contains { body[$0] != nil }
+    }
+}
+
 public extension LicenseSeat {
     /// Deactivate the current license
     /// - Throws: ``LicenseSeatError/noActiveLicense`` if no license is active,
@@ -150,6 +163,9 @@ public extension LicenseSeat {
                     expectedIdentity: CachedLicenseIdentity(license)
                 )
             }
+            if let apiError = error as? APIError, apiError.isAuthoritativeDenial {
+                recordThrownAuthoritativeDenial(apiError, expectedIdentity: CachedLicenseIdentity(license))
+            }
             eventBus.emit(.heartbeatError, ["error": error])
             throw error
         }
@@ -184,18 +200,15 @@ private extension LicenseSeat {
         let code = apiError.code?.lowercased()
         switch apiError.status {
         case 404:
-            // The server answers an activation that is already gone with the
-            // generic `not_found` and the message "Activation not found.".
-            // Only that pair counts: any other `not_found` must not clear state.
-            if code == "not_found" {
+            // A missing activation has its own code, `activation_not_found`.
+            // Older servers shared `not_found` with other resources, so only
+            // the exact legacy message confirms that the activation is gone.
+            if apiError.code == "not_found" {
                 return apiError.message == "Activation not found."
             }
-            return code.map {
-                ["license_not_found", "activation_not_found", "already_deactivated"]
-                    .contains($0)
-            } == true
+            return code == "activation_not_found" || code == "already_deactivated"
         case 410:
-            return true
+            return code == "activation_not_found" || code == "already_deactivated"
         case 422:
             return apiError.isLicenseTerminalError || code == "already_deactivated"
         default:

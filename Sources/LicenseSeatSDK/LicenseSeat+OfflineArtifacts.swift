@@ -201,7 +201,11 @@ extension LicenseSeat {
             message: nil,
             warnings: nil,
             license: licenseResponse,
-            activation: nil
+            activation: nil,
+            verifiedOfflineDeadline: verifiedOfflineDeadline(
+                issuedAt: payload.iat, expiresAt: payload.exp, grace: payload.gracePeriod,
+                licenseExpiresAt: payload.licenseExpiresAt
+            )
         )
     }
 }

@@ -153,6 +153,8 @@ public final class LicenseSeat {
     internal var initializationTask: Task<Void, Never>?
     internal var backgroundValidationTask: Task<Void, Never>?
     internal var offlineSyncTask: Task<Void, Never>?
+    internal var lastStaleRefresh: (identity: CachedLicenseIdentity, at: Date)?
+    internal private(set) var isShutDown = false
 
     /// Timer for connectivity polling (fallback when NWPathMonitor unavailable)
     nonisolated(unsafe) internal var connectivityTimer: Timer?
@@ -378,6 +380,7 @@ public final class LicenseSeat {
     /// Stop all work owned by an instance that is being replaced, without
     /// deleting the protected activation that its replacement should adopt.
     internal func shutdown() {
+        isShutDown = true
         currentActivationRequestID = nil
         currentValidationRequestID = nil
         currentHeartbeatRequestID = nil

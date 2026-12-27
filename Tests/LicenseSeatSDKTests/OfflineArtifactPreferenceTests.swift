@@ -618,6 +618,66 @@ final class OfflineArtifactPreferenceTests: LicenseSeatTestCase {
         }
     }
 
+    // MARK: - Deactivation after a seat transfer
+
+    private func respondToDeactivationWith404(code: String, message: String) {
+        MockURLProtocol.requestHandler = { request in
+            guard request.url?.path.hasSuffix("/licenses/deactivate") == true else {
+                throw URLError(.notConnectedToInternet)
+            }
+            return try Self.response(request, status: 404, json: [
+                "error": ["code": code, "message": message]
+            ])
+        }
+    }
+
+    func testMissingActivationClearsBothOfflineArtifactsAcrossRestart() async throws {
+        await sdk.waitForInitialization()
+        for (code, message) in [
+            ("activation_not_found", "This seat was moved."),
+            ("not_found", "Activation not found.")
+        ] {
+            cacheFixtureIdentity()
+            XCTAssertTrue(sdk.cache.setMachineFile(try Self.machineFile("valid")))
+            XCTAssertTrue(sdk.cache.setOfflineToken(try signedToken()))
+            respondToDeactivationWith404(code: code, message: message)
+
+            try await sdk.deactivate()
+            XCTAssertNil(sdk.currentLicense(), code)
+            XCTAssertNil(sdk.cache.getMachineFile(), code)
+            XCTAssertNil(sdk.cache.getOfflineToken(), code)
+
+            reconfigure(legacyOfflineTokensEnabled: true)
+            await sdk.waitForInitialization()
+            XCTAssertNil(sdk.currentLicense(), code)
+            XCTAssertNil(sdk.cache.getMachineFile(), code)
+            XCTAssertNil(sdk.cache.getOfflineToken(), code)
+        }
+    }
+
+    func testUnrelatedDeactivation404RetainsBothOfflineArtifactsAcrossRestart() async throws {
+        await sdk.waitForInitialization()
+        let file = try Self.machineFile("valid")
+        let token = try signedToken()
+        XCTAssertTrue(sdk.cache.setMachineFile(file))
+        XCTAssertTrue(sdk.cache.setOfflineToken(token))
+        respondToDeactivationWith404(code: "product_not_found", message: "Activation not found.")
+        do {
+            try await sdk.deactivate()
+            XCTFail("An unrelated 404 must preserve the installation")
+        } catch let error as APIError {
+            XCTAssertEqual(error.code, "product_not_found")
+        }
+
+        reconfigure(legacyOfflineTokensEnabled: true)
+        await sdk.waitForInitialization()
+        XCTAssertEqual(sdk.currentLicense()?.activationId, Self.fixture.activationId)
+        XCTAssertEqual(sdk.cache.getMachineFile(), file)
+        XCTAssertEqual(sdk.cache.getOfflineToken(), token)
+        let result = await sdk.verifyCachedOffline()
+        XCTAssertTrue(result.valid, result.code ?? "")
+    }
+
     // MARK: - Verification preference
 
     func testVerifyCachedOfflineUsesTheMachineFile() async throws {

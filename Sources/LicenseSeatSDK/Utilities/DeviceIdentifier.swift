@@ -150,7 +150,12 @@ enum DeviceIdentifier {
             userDefaults.set(identifier, forKey: cacheKey)
         }
         #else
+        let previous = userDefaults.string(forKey: cacheKey)
         userDefaults.set(identifier, forKey: cacheKey)
+        guard userDefaults.synchronize() else {
+            userDefaults.set(previous, forKey: cacheKey)
+            throw LicenseSeatError.deviceIdentifierError
+        }
         #endif
     }
 
@@ -164,6 +169,8 @@ enum DeviceIdentifier {
         SecItemDelete(
             keychainQuery(keychainServiceSuffix: keychainServiceSuffix) as CFDictionary
         )
+        #else
+        userDefaults.synchronize()
         #endif
     }
 

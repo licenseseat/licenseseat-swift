@@ -76,7 +76,7 @@ extension LicenseSeat {
         eventPublisher
             .compactMap { event in
                 switch event.kind {
-                case .licenseLoaded,
+                case .licenseLoaded, .licenseStorageUnavailable,
                      .activationSuccess, .activationError,
                      .validationSuccess, .validationFailed,
                      .validationOfflineSuccess, .validationOfflineFailed,
@@ -96,7 +96,7 @@ extension LicenseSeat {
         eventPublisher
             .compactMap { event in
                 switch event.kind {
-                case .activationSuccess,
+                case .activationSuccess, .licenseStorageUnavailable,
                      .validationSuccess, .validationFailed,
                      .validationOfflineSuccess, .validationOfflineFailed,
                      .licenseRevoked, .deactivationSuccess, .sdkReset:

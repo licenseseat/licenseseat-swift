@@ -104,6 +104,7 @@ extension LicenseCache {
             return value
         }
 
+        guard !lastSeenTimestampReadFailed else { return nil }
         let legacyValue = legacyPreferenceValue(forKey: Key.lastSeenTimestamp)
         guard legacyValue > 0 else { return nil }
         setLastSeenTimestamp(legacyValue)
@@ -116,17 +117,17 @@ extension LicenseCache {
         guard timestamp.isFinite, timestamp > 0 else { return false }
 
         // Never ratchet over a watermark we could not read: that could lower it.
-        if case .failed = readProtectedOutcome(forKey: Key.lastSeenTimestamp) {
-            return false
+        func timestampValue(_ outcome: ProtectedReadOutcome) -> TimeInterval? {
+            guard case .found(let data) = outcome,
+                  let string = String(data: data, encoding: .utf8) else { return nil }
+            return TimeInterval(string)
         }
-        let protectedValue = readProtectedData(forKey: Key.lastSeenTimestamp)
-            .flatMap { String(data: $0, encoding: .utf8) }
-            .flatMap(TimeInterval.init)
-        let legacyProtectedValue = readLegacyProtectedData(
-            forKey: Key.lastSeenTimestamp
-        )
-            .flatMap { String(data: $0, encoding: .utf8) }
-            .flatMap(TimeInterval.init)
+        let current = readProtectedOutcome(forKey: Key.lastSeenTimestamp)
+        if case .failed = current { return false }
+        let legacy = readProtectedOutcome(forKey: Key.lastSeenTimestamp, legacy: true)
+        if case .failed = legacy { return false }
+        let protectedValue = timestampValue(current)
+        let legacyProtectedValue = timestampValue(legacy)
         let legacyValue = legacyPreferenceValue(forKey: Key.lastSeenTimestamp)
         let protectedWatermark = protectedValue.flatMap {
             $0.isFinite && $0 > 0 ? $0 : nil

@@ -38,7 +38,7 @@ public struct LicenseSeatConfig {
     internal static let maximumRequestTimeout: TimeInterval = 300
 
     /// The current SDK version. Single source of truth for version information.
-    public static let sdkVersion = "0.6.0"
+    public static let sdkVersion = "0.7.0"
 
     /// The production API base URL (v1). Single source of truth for the default endpoint.
     public static let productionAPIBaseURL = "https://licenseseat.com/api/v1"
@@ -121,6 +121,10 @@ public struct LicenseSeatConfig {
     /// Defaults to `true`; disabling this option alone does not establish legal compliance.
     public var telemetryEnabled: Bool
 
+    /// Optional version for license decisions. Sent on gated license actions
+    /// even when telemetry is disabled. Use 1–64 visible ASCII characters.
+    public var softwareVersion: String?
+
     /// Application version reported in telemetry. When `nil` the SDK reads
     /// `CFBundleShortVersionString` from the main bundle, which is unavailable
     /// for command-line tools and SPM-embedded hosts. An explicit value that is
@@ -202,7 +206,7 @@ public struct LicenseSeatConfig {
         return LicenseSeatConfig()
     }
 
-    /// Initialize with custom values
+    /// Create a configuration without declaring a software version for license decisions.
     public init(
         apiBaseUrl: String = LicenseSeatConfig.productionAPIBaseURL,
         apiKey: String? = nil,
@@ -225,6 +229,44 @@ public struct LicenseSeatConfig {
         maxOfflineDays: Int = 0,
         maxClockSkewMs: TimeInterval = 300000
     ) {
+        self.init(
+            apiBaseUrl: apiBaseUrl, apiKey: apiKey, productSlug: productSlug,
+            storagePrefix: storagePrefix, deviceIdentifier: deviceIdentifier,
+            autoValidateInterval: autoValidateInterval, heartbeatInterval: heartbeatInterval,
+            networkRecheckInterval: networkRecheckInterval, requestTimeout: requestTimeout,
+            maxRetries: maxRetries, retryDelay: retryDelay, debug: debug,
+            telemetryEnabled: telemetryEnabled, softwareVersion: nil,
+            appVersion: appVersion, appBuild: appBuild,
+            offlineTokenRefreshInterval: offlineTokenRefreshInterval,
+            offlineFallbackMode: offlineFallbackMode, offlineFallbackEnabled: offlineFallbackEnabled,
+            maxOfflineDays: maxOfflineDays, maxClockSkewMs: maxClockSkewMs
+        )
+    }
+
+    /// Declare a software version for license decisions independently of telemetry.
+    public init(
+        apiBaseUrl: String = LicenseSeatConfig.productionAPIBaseURL,
+        apiKey: String? = nil,
+        productSlug: String? = nil,
+        storagePrefix: String = "licenseseat_",
+        deviceIdentifier: String? = nil,
+        autoValidateInterval: TimeInterval = 3600,
+        heartbeatInterval: TimeInterval = 300,
+        networkRecheckInterval: TimeInterval = 30,
+        requestTimeout: TimeInterval = 30,
+        maxRetries: Int = 3,
+        retryDelay: TimeInterval = 1,
+        debug: Bool = false,
+        telemetryEnabled: Bool = true,
+        softwareVersion: String?,
+        appVersion: String? = nil,
+        appBuild: String? = nil,
+        offlineTokenRefreshInterval: TimeInterval = 259200,
+        offlineFallbackMode: OfflineFallbackMode = .networkOnly,
+        offlineFallbackEnabled: Bool = true,
+        maxOfflineDays: Int = 0,
+        maxClockSkewMs: TimeInterval = 300000
+    ) {
         self.apiBaseUrl = apiBaseUrl
         self.apiKey = apiKey
         self.productSlug = productSlug
@@ -238,6 +280,7 @@ public struct LicenseSeatConfig {
         self.retryDelay = retryDelay
         self.debug = debug
         self.telemetryEnabled = telemetryEnabled
+        self.softwareVersion = softwareVersion
         self.appVersion = appVersion
         self.appBuild = appBuild
         self.offlineTokenRefreshInterval = offlineTokenRefreshInterval

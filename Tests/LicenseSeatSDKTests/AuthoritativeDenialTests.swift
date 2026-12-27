@@ -39,7 +39,8 @@ final class AuthoritativeDenialTests: LicenseSeatTestCase {
     private func makeSDK(
         mode: LicenseSeatConfig.OfflineFallbackMode = .always,
         appVersion: String = "3.0.1",
-        telemetryEnabled: Bool = true
+        telemetryEnabled: Bool = true,
+        softwareVersion: String? = nil
     ) -> LicenseSeat {
         LicenseSeat(
             config: LicenseSeatConfig(
@@ -52,6 +53,7 @@ final class AuthoritativeDenialTests: LicenseSeatTestCase {
                 heartbeatInterval: 0,
                 maxRetries: 0,
                 telemetryEnabled: telemetryEnabled,
+                softwareVersion: softwareVersion,
                 appVersion: appVersion,
                 offlineFallbackMode: mode
             ),
@@ -77,7 +79,7 @@ final class AuthoritativeDenialTests: LicenseSeatTestCase {
 
     // MARK: - Fixtures
 
-    private func cacheActivationWithValidGrant() throws {
+    private func cacheActivationWithValidGrant(ageSeconds: Int = 60) throws {
         XCTAssertTrue(sdk.cache.setLicense(License(
             licenseKey: Self.licenseKey,
             deviceId: Self.deviceId,
@@ -89,7 +91,7 @@ final class AuthoritativeDenialTests: LicenseSeatTestCase {
         let payload = OfflineTokenResponse.TokenPayload(
             schemaVersion: 1, licenseKey: Self.licenseKey, productSlug: Self.productSlug,
             planKey: "personal", mode: "hardware_locked", seatLimit: 1, deviceId: Self.deviceId,
-            iat: now - 60, exp: now + 30 * 86_400, nbf: now - 60, licenseExpiresAt: nil,
+            iat: now - ageSeconds, exp: now + 30 * 86_400, nbf: now - ageSeconds, licenseExpiresAt: nil,
             kid: Self.kid, entitlements: [], metadata: nil
         )
         let canonical = try CanonicalJSON.stringify(
@@ -170,10 +172,12 @@ final class AuthoritativeDenialTests: LicenseSeatTestCase {
     private func relaunch(
         appVersion: String,
         mode: LicenseSeatConfig.OfflineFallbackMode = .always,
-        telemetryEnabled: Bool = true
+        telemetryEnabled: Bool = true,
+        softwareVersion: String? = nil
     ) async {
         sdk.shutdown()
-        sdk = makeSDK(mode: mode, appVersion: appVersion, telemetryEnabled: telemetryEnabled)
+        sdk = makeSDK(mode: mode, appVersion: appVersion, telemetryEnabled: telemetryEnabled,
+                      softwareVersion: softwareVersion)
         await sdk.waitForInitialization()
     }
 
@@ -193,6 +197,166 @@ final class AuthoritativeDenialTests: LicenseSeatTestCase {
             _ = try await sdk.validate(licenseKey: Self.licenseKey)
             XCTFail("\(label): an outage fell back to the grant", file: file, line: line)
         } catch {}
+    }
+
+    func testMachineFileRefreshDenialStopsLegacyFallbackAndSurvivesRelaunch() async throws {
+        await sdk.waitForInitialization()
+        let denied = Self.respond(403, ["error": ["code": "version_not_entitled", "message": "Not covered"]])
+        MockURLProtocol.requestHandler = { request in
+            if request.url?.path.hasSuffix("/offline-token") == true {
+                XCTFail("An entitlement refusal must stop the legacy fallback")
+            }
+            guard request.url?.path.hasSuffix("/machine-file") == true else {
+                throw URLError(.notConnectedToInternet)
+            }
+            return try denied(request)
+        }
+        await sdk.syncOfflineAssets()
+        assertGrantKept()
+        assertInvalid()
+        await assertNotOfflineValid("machine-file refusal")
+        await relaunch(appVersion: "3.0.1")
+        await assertNotOfflineValid("machine-file refusal on relaunch")
+    }
+
+    func testLegacyRefreshDenialSurvivesOutageAndRelaunch() async throws {
+        await sdk.waitForInitialization()
+        let unavailable = Self.respond(503, ["error": ["code": "temporary", "message": "Try later"]])
+        let denied = Self.respond(403, ["error": ["code": "not_entitled", "message": "Not covered"]])
+        MockURLProtocol.requestHandler = { request in
+            if request.url?.path.hasSuffix("/machine-file") == true {
+                return try unavailable(request)
+            }
+            guard request.url?.path.hasSuffix("/offline-token") == true else {
+                throw URLError(.notConnectedToInternet)
+            }
+            return try denied(request)
+        }
+        await sdk.syncOfflineAssets()
+        assertGrantKept()
+        assertInvalid()
+        await assertNotOfflineValid("legacy refusal")
+        await relaunch(appVersion: "3.0.1")
+        await assertNotOfflineValid("legacy refusal on relaunch")
+    }
+
+    func testShutdownFencesQueuedRefreshAndNetworkChanges() async {
+        await sdk.waitForInitialization()
+        sdk.shutdown()
+        MockURLProtocol.requestHandler = { request in
+            if request.url?.path.contains("/licenses/") == true {
+                XCTFail("A replaced instance may not refresh the shared cache")
+            }
+            throw URLError(.notConnectedToInternet)
+        }
+        sdk.handleNetworkStatusChange(isOnline: false)
+        sdk.handleNetworkStatusChange(isOnline: true)
+        sdk.startOfflineAssetSync()
+        await sdk.syncOfflineAssets()
+        await sdk.offlineSyncTask?.value
+        XCTAssertNil(sdk.offlineSyncTask)
+        XCTAssertNil(sdk.currentOfflineSyncRequestID)
+    }
+
+    func testExplicitVersionSendsOnlyToGatedEndpointsWithTelemetryOff() throws {
+        let config = LicenseSeatConfig(
+            telemetryEnabled: false, softwareVersion: "3.2.1", appVersion: "4.1"
+        )
+        let client = APIClient(config: config, session: Self.makeMockedSession())
+        let gated = ["activate", "validate", "heartbeat", "machine-file", "offline-token"]
+        for action in gated + ["deactivate"] {
+            let url = try XCTUnwrap(URL(string: "https://api.test.com/products/app/licenses/\(action)"))
+            let request = try client.makeRequest(
+                url: url, method: "POST", body: ["license_key": Self.licenseKey], headers: [:]
+            )
+            let body = try JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any]
+            XCTAssertEqual(body?["software_version"] as? String, gated.contains(action) ? "3.2.1" : nil)
+            XCTAssertNil(body?["telemetry"])
+        }
+    }
+
+    func testInvalidSoftwareVersionFailsBeforeSending() throws {
+        let url = try XCTUnwrap(URL(string: "https://api.test.com/products/app/licenses/validate"))
+        for version in ["", "a b", "3\n2", "été", String(repeating: "1", count: 65)] {
+            let client = APIClient(config: LicenseSeatConfig(softwareVersion: version),
+                                   session: Self.makeMockedSession())
+            XCTAssertThrowsError(try client.makeRequest(
+                url: url, method: "POST", body: ["license_key": Self.licenseKey], headers: [:]
+            ))
+        }
+    }
+
+    func testExplicitVersionAllowsCheckedRecoveryWithTelemetryOff() async throws {
+        await relaunch(appVersion: "2.0", telemetryEnabled: false, softwareVersion: "3.0.1")
+        await validateOnline(Self.validation(valid: false, code: "version_not_entitled"))
+        await assertNotOfflineValid("explicit version above ceiling")
+        await relaunch(appVersion: "2.0", telemetryEnabled: false, softwareVersion: "3.0.1")
+        await assertNotOfflineValid("explicit version above ceiling after restart")
+        await validateOnline(Self.validation(valid: true, code: nil, ceiling: "4.0.0"))
+        MockURLProtocol.requestHandler = { _ in throw URLError(.notConnectedToInternet) }
+        await relaunch(appVersion: "2.0", telemetryEnabled: false, softwareVersion: "3.0.1")
+        let verified = await sdk.verifyCachedOffline()
+        XCTAssertTrue(verified.valid)
+    }
+
+    func testNewMinimumDeniesPreviouslyAcceptedVersionDuringOutage() async throws {
+        await relaunch(appVersion: "1.0")
+        await validateOnline(Self.validation(valid: true, code: nil))
+        await relaunch(appVersion: "1.1")
+        var refusal = Self.validation(valid: false, code: "version_not_entitled", ceiling: "3.0")
+        var license = try XCTUnwrap(refusal["license"] as? [String: Any])
+        license["active_entitlements"] = [["key": "updates", "minimum_version": "2", "below_version": "3"]]
+        refusal["license"] = license
+        await validateOnline(refusal)
+        MockURLProtocol.requestHandler = { _ in throw URLError(.notConnectedToInternet) }
+        await relaunch(appVersion: "1.0")
+        await assertNotOfflineValid("version below new minimum")
+        await relaunch(appVersion: "2.0")
+        let verified = await sdk.verifyCachedOffline()
+        XCTAssertTrue(verified.valid)
+    }
+
+    func testSuccessfulValidationReplacesLicenseMetadataIncludingRemovedKeys() async throws {
+        await sdk.waitForInitialization()
+        for metadata in [["color": "blue"], ["color": "green"], [:]] {
+            var response = Self.validation(valid: true, code: nil)
+            var license = try XCTUnwrap(response["license"] as? [String: Any])
+            license["metadata"] = metadata
+            response["license"] = license
+            MockURLProtocol.requestHandler = Self.respond(200, response)
+            let result = try await sdk.validate(licenseKey: Self.licenseKey)
+            XCTAssertTrue(result.valid)
+            XCTAssertEqual(result.license.metadata?["color"]?.value as? String, metadata["color"])
+            XCTAssertEqual(sdk.currentLicense()?.metadata?["color"]?.value as? String, metadata["color"])
+        }
+    }
+
+    func testFrequentRelaunchRefreshesStaleGrantOnlyAfterOnlineValidation() async throws {
+        await sdk.waitForInitialization()
+        try cacheActivationWithValidGrant(ageSeconds: 48 * 3600)
+        await relaunch(appVersion: "3.0.1")
+        XCTAssertNil(sdk.lastStaleRefresh)
+        let validation = Self.respond(200, Self.validation(valid: true, code: nil, ceiling: nil))
+        let refused = Self.respond(403, ["error": ["code": "not_entitled", "message": "No offline grant"]])
+        MockURLProtocol.requestHandler = { request in
+            if request.url?.path.hasSuffix("/validate") == true { return try validation(request) }
+            if request.url?.path.hasSuffix("/machine-file") == true { return try refused(request) }
+            throw URLError(.notConnectedToInternet)
+        }
+        let online = try await sdk.validate(licenseKey: Self.licenseKey)
+        XCTAssertTrue(online.valid)
+        let refresh = try XCTUnwrap(sdk.offlineSyncTask)
+        await refresh.value
+        XCTAssertNotNil(sdk.lastStaleRefresh)
+        assertInvalid()
+        await assertNotOfflineValid("the stale refresh refusal must be honored")
+    }
+
+    func testFreshGrantDoesNotTriggerAnExtraCheckout() async throws {
+        await sdk.waitForInitialization()
+        await validateOnline(Self.validation(valid: true, code: nil))
+        XCTAssertNil(sdk.lastStaleRefresh)
+        XCTAssertNil(sdk.offlineSyncTask)
     }
 
     // MARK: - Round 3 (Astra on #26, de86c5b)
@@ -430,6 +594,21 @@ final class AuthoritativeDenialTests: LicenseSeatTestCase {
                 return XCTFail("thrown=\(thrown): rollback to 2.9.0 must work offline, got \(sdk.getStatus())")
             }
         }
+    }
+
+    func testHeartbeatSeatRefusalSurvivesALaterOutage() async throws {
+        MockURLProtocol.requestHandler = Self.respond(422, [
+            "error": ["code": "seat_limit_exceeded", "message": "All seats in use"]
+        ])
+        do {
+            try await sdk.heartbeat()
+            XCTFail("expected the server refusal")
+        } catch let error as APIError {
+            XCTAssertTrue(error.isAuthoritativeDenial)
+        }
+        assertInvalid()
+        assertGrantKept()
+        await assertNotOfflineValid("heartbeat seat refused")
     }
 
     func testSeatLimitExceededIsAnAuthoritativeDenial() async throws {

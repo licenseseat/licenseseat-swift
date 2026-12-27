@@ -26,6 +26,7 @@ extension LicenseSeat {
     func recordOfflineRuntimeTrust(_ result: ValidationResponse) {
         if result.valid {
             recordRuntimeTrust(.signedOfflineArtifact)
+            runtimeTrust?.validation = result
         } else if result.code == "no_offline_token" {
             runtimeTrust = nil
         } else {
@@ -38,13 +39,29 @@ extension LicenseSeat {
         guard let runtimeTrust, cachedLicenseMatches(runtimeTrust.identity) else {
             return nil
         }
+        if let result = runtimeTrust.validation, decisionExpired(result) {
+            return .failClosedDenial
+        }
         return runtimeTrust.source
     }
 
-    private func unexpiredEntitlements(of validation: ValidationResponse) -> [Entitlement] {
+    /// Check at use time, including immediately after sleep. The cached
+    /// validation may be a decoded copy and intentionally has no local proof.
+    func decisionExpired(_ validation: ValidationResponse) -> Bool {
+        guard validation.valid else { return false }
+        let now = authorizationTime()
+        if let expiry = validation.license.expiresAt, expiry <= now { return true }
+        guard let trust = runtimeTrust, trust.source == .signedOfflineArtifact,
+              trust.identity.licenseKey == validation.license.key,
+              cachedLicenseMatches(trust.identity) else { return false }
+        guard let deadline = trust.validation?.verifiedOfflineDeadline else { return true }
+        return now >= deadline
+    }
+
+    func unexpiredEntitlements(of validation: ValidationResponse) -> [Entitlement] {
         let now = authorizationTime()
         return validation.license.activeEntitlements.filter {
-            $0.expiresAt.map { $0 >= now } ?? true
+            $0.expiresAt.map { $0 > now } ?? true
         }
     }
 }
@@ -102,6 +119,15 @@ public extension LicenseSeat {
     /// friends one by one (or the stringly `LicenseSeatStore.debugReport()`).
     func stateSnapshot() -> LicenseStateSnapshot {
         let status = getStatus()
+        // Preserve the status observation if the Keychain unlocks on a
+        // subsequent read while constructing this snapshot.
+        let unavailable: Bool
+        if case .pending = status {
+            unavailable = isLicenseStorageUnavailable
+                || cache.failedReadKeys.contains(LicenseCache.Key.authoritativeDenial)
+        } else {
+            unavailable = false
+        }
         let license = cache.getLicense()
         let validation = license?.validation
         let grantsAccess: Bool
@@ -122,7 +148,7 @@ public extension LicenseSeat {
             trustedSource: currentRuntimeTrust,
             lastSeenTimestamp: lastSeenTimestamp(),
             nextAutoValidationAt: nextAutoValidationAt,
-            licenseStorageUnavailable: license == nil && isLicenseStorageUnavailable
+            licenseStorageUnavailable: unavailable || (license == nil && isLicenseStorageUnavailable)
         )
     }
 

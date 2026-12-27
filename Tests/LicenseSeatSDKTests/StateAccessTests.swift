@@ -177,6 +177,41 @@ final class StateAccessTests: LicenseSeatTestCase {
         XCTAssertNotNil(snapshot.lastSeenTimestamp)
     }
 
+    func testSleepingTrialStopsGrantingAtItsDeadlineBeforeTheNextValidation() async throws {
+        try cachePersistedLicense(validated: false)
+        let now = floor(Date().timeIntervalSince1970)
+        let clock = ManualClockSource(wall: now)
+        sdk.authorizationClock = clock.makeClock()
+        let formatter = ISO8601DateFormatter()
+        let entitlements: [[String: Any]] = [
+            ["key": "ocr", "expires_at": NSNull()],
+            ["key": "updates", "expires_at": formatter.string(from: Date(timeIntervalSince1970: now + 30))]
+        ]
+        var response = Self.validationJSON()
+        var license = Self.licenseJSON(entitlements: entitlements)
+        license["expires_at"] = formatter.string(from: Date(timeIntervalSince1970: now + 60))
+        response["license"] = license
+        let body = response
+        MockURLProtocol.requestHandler = { try Self.json($0, 200, body) }
+        _ = try await sdk.validate(licenseKey: Self.licenseKey)
+
+        XCTAssertTrue(sdk.checkEntitlement("updates").active)
+        clock.elapse(30)
+        XCTAssertFalse(sdk.checkEntitlement("updates").active)
+        XCTAssertEqual(sdk.stateSnapshot().activeEntitlements.map(\.key), ["ocr"])
+        XCTAssertTrue(sdk.checkEntitlement("ocr").active)
+        clock.elapse(30)
+        XCTAssertFalse(sdk.checkEntitlement("ocr").active)
+        XCTAssertNil(sdk.currentTrustedLicense)
+        XCTAssertTrue(sdk.stateSnapshot().activeEntitlements.isEmpty)
+        guard case .invalid = sdk.getStatus() else { return XCTFail("Trial is still active") }
+
+        MockURLProtocol.requestHandler = { try Self.json($0, 200, Self.validationJSON()) }
+        let restored = await sdk.restoreLicense()
+        XCTAssertTrue(restored.restored)
+        XCTAssertNotNil(sdk.currentTrustedLicense)
+    }
+
     func testOnlineDenialIsTrustedAsAFailClosedDenial() async throws {
         try cachePersistedLicense(validated: true)
         let body = Self.validationJSON(valid: false)
@@ -219,6 +254,11 @@ final class StateAccessTests: LicenseSeatTestCase {
 
         XCTAssertEqual(sdk.currentTrustedLicenseSource, .signedOfflineArtifact)
         XCTAssertEqual(sdk.currentTrustedLicense?.key, Self.licenseKey)
+        let clock = ManualClockSource(wall: Double(now))
+        sdk.authorizationClock = clock.makeClock()
+        clock.elapse(86_400)
+        XCTAssertNil(sdk.currentTrustedLicense)
+        guard case .offlineInvalid = sdk.getStatus() else { return XCTFail("Offline grant is still active") }
     }
 
     func testResetAndRevocationDropTrust() async throws {

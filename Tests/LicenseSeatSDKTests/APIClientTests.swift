@@ -114,6 +114,62 @@ final class APIClientTests: LicenseSeatTestCase {
         XCTAssertEqual(attempts, 1)
     }
 
+    #if os(Linux)
+    func testCancellingInjectedRequestDoesNotBlockTheProtocolCallback() async {
+        let entered = expectation(description: "injected session is delivering the response")
+        let resume = DispatchSemaphore(value: 0)
+        var connectivityChanges: [Bool] = []
+        apiClient.onNetworkStatusChange = { connectivityChanges.append($0) }
+        MockURLProtocol.requestHandler = { request in
+            entered.fulfill()
+            // Cancellation must return so the caller can release a pending
+            // protocol callback. The timeout only bounds a broken transport.
+            XCTAssertEqual(resume.wait(timeout: .now() + 5), .success)
+            let response = HTTPURLResponse(
+                url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil
+            )!
+            return (response, Data(#"{"message":"late"}"#.utf8))
+        }
+        let operation = Task {
+            let _: TestResponse = try await self.apiClient.get(path: "/cancel-race")
+        }
+        await assertFulfillment(of: [entered], timeout: 5)
+        operation.cancel()
+        resume.signal()
+
+        do {
+            try await operation.value
+            XCTFail("A late response cannot complete a cancelled operation")
+        } catch is CancellationError {
+            // Cancellation raced with the completed response.
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .cancelled)
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+        XCTAssertTrue(connectivityChanges.isEmpty)
+    }
+
+    func testPrecancelledInjectedRequestNeverReachesTransport() async {
+        MockURLProtocol.requestHandler = { _ in
+            XCTFail("A request cancelled before it starts should not reach URLSession")
+            throw URLError(.cancelled)
+        }
+        let operation = Task { @MainActor in
+            let _: TestResponse = try await self.apiClient.get(path: "/pre-cancelled")
+        }
+        operation.cancel()
+        do {
+            try await operation.value
+            XCTFail("Expected task cancellation")
+        } catch is CancellationError {
+            // The request was never started.
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+    }
+    #endif
+
     func testCancelledTransportIsNotRetriedOrReportedAsOffline() async {
         var attempts = 0
         var connectivityChanges: [Bool] = []

@@ -35,6 +35,9 @@ public struct Entitlement: Codable, Equatable, Sendable {
     /// servers older than the field simply never send it.
     public let belowVersion: String?
 
+    /// Inclusive software version floor for the updates entitlement.
+    public let minimumVersion: String?
+
     /// Additional metadata
     public let metadata: [String: AnyCodable]?
 
@@ -42,33 +45,53 @@ public struct Entitlement: Codable, Equatable, Sendable {
         case key
         case expiresAt = "expires_at"
         case belowVersion = "below_version"
+        case minimumVersion = "minimum_version"
         case metadata
     }
 
+    /// Create an entitlement without a minimum version.
     public init(
         key: String,
         expiresAt: Date? = nil,
         belowVersion: String? = nil,
         metadata: [String: AnyCodable]? = nil
     ) {
+        self.init(key: key, expiresAt: expiresAt, belowVersion: belowVersion, minimumVersion: nil, metadata: metadata)
+    }
+
+    /// Create an entitlement with an optional inclusive minimum version.
+    public init(
+        key: String,
+        expiresAt: Date? = nil,
+        belowVersion: String? = nil,
+        minimumVersion: String?,
+        metadata: [String: AnyCodable]? = nil
+    ) {
         self.key = key
         self.expiresAt = expiresAt
         self.belowVersion = belowVersion
+        self.minimumVersion = minimumVersion
         self.metadata = metadata
     }
 
-    /// Whether this entitlement's version ceiling covers the given app
+    /// Whether this entitlement's version range covers the given app
     /// version — the client-side half of the server's version gate, for
     /// apps that want to enforce locally as well (belt-and-suspenders when
     /// the server was never told the app's version).
     ///
-    /// No ceiling covers everything. The comparison matches the server's
-    /// rule exactly: **exclusive**, on **core** versions (`"3.0"` counts as
+    /// The inclusive floor and exclusive ceiling are optional. Compare
+    /// **core** versions (`"3.0"` counts as
     /// `3.0.0`; a prerelease OF the ceiling is not below it), failing
     /// **open** on unparseable strings — local gating is a second line of
     /// defense and must never brick an app; the server stays authoritative.
     public func covers(version: String) -> Bool {
-        Self.versionCovered(version, byCeiling: belowVersion)
+        if let minimumVersion,
+           let current = Self.coreComponents(version),
+           let minimum = Self.coreComponents(minimumVersion),
+           current.lexicographicallyPrecedes(minimum) {
+            return false
+        }
+        return Self.versionCovered(version, byCeiling: belowVersion)
     }
 
     /// The pure comparison behind ``covers(version:)``, for callers that
@@ -241,6 +264,14 @@ public struct ValidationResponse: Codable, Equatable, Sendable {
     public let license: LicenseResponse
     public let activation: ActivationResponseNested?
 
+    // Computed only when this process verifies the signed artifact. Never
+    // accept this deadline from JSON or persist it as a grant after restart.
+    var verifiedOfflineDeadline: Date?
+
+    enum CodingKeys: String, CodingKey {
+        case object, valid, code, message, warnings, license, activation
+    }
+
     /// Nested activation without full license (to avoid circular reference)
     public struct ActivationResponseNested: Codable, Equatable, Sendable {
         public let id: String
@@ -332,6 +363,13 @@ public struct License: Codable, Equatable, Sendable {
 
     /// Current validation state
     public var validation: ValidationResponse?
+
+    /// Metadata from the latest successful validation in this snapshot.
+    /// Call validate again and read a new snapshot to observe server changes.
+    public var metadata: [String: AnyCodable]? {
+        guard let validation, validation.valid else { return nil }
+        return validation.license.metadata
+    }
 
     enum CodingKeys: String, CodingKey {
         case licenseKey = "license_key"

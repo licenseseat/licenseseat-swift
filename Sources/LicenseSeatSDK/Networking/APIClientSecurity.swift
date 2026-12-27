@@ -176,6 +176,42 @@ final class BoundedSessionDelegate: NSObject, URLSessionDataDelegate, @unchecked
     }
 }
 
+#if os(Linux)
+/// Corelibs' async URLSession adapter resumes the Swift task inline on the
+/// URL loading queue. Cancelling it can take the same two locks in reverse
+/// order. Keep the caller's session and delegate, and use its ordinary
+/// completion queue. Never wait for the URL queue inside a cancellation hook.
+enum InjectedSessionRequest {
+    static func data(
+        for request: URLRequest,
+        using session: URLSession
+    ) async throws -> (Data, URLResponse) {
+        try Task.checkCancellation()
+        let cancellation = RequestCancellationState()
+        let result: (Data, URLResponse) = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let task = session.dataTask(with: request) { data, response, error in
+                    if let error {
+                        continuation.resume(throwing: error)
+                    } else if let response {
+                        continuation.resume(returning: (data ?? Data(), response))
+                    } else {
+                        continuation.resume(throwing: URLError(.badServerResponse))
+                    }
+                }
+                cancellation.activate(task)
+                task.resume()
+            }
+        } onCancel: {
+            DispatchQueue.global().async { cancellation.cancel() }
+        }
+        // A response can finish while the cancellation is queued.
+        try Task.checkCancellation()
+        return result
+    }
+}
+#endif
+
 private final class RequestCancellationState: @unchecked Sendable {
     private let lock = NSLock()
     private var task: URLSessionTask?

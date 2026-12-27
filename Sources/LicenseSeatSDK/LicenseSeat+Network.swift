@@ -40,6 +40,7 @@ extension LicenseSeat {
     }
 
     internal func handleNetworkStatusChange(isOnline: Bool) {
+        guard !isShutDown else { return }
         let wasOnline = self.isOnline
         self.isOnline = isOnline
 

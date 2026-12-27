@@ -89,6 +89,14 @@ final class MockURLProtocol: URLProtocol {
     }
     
     override func startLoading() {
+        #if os(Linux)
+        // A cancellation can already be queued behind the protocol's start.
+        // Leave that completion to corelibs. Otherwise this synchronous mock
+        // delivers one terminal callback and detaches its client, so a later
+        // stop cannot deliver a second callback to a removed task.
+        guard task?.state != .canceling else { return }
+        defer { client = nil }
+        #endif
         guard let handler = MockURLProtocol.requestHandler else {
             // If no handler is provided, respond with 200 and empty JSON to avoid crashing tests
             let emptyData = try! JSONSerialization.data(withJSONObject: [:])

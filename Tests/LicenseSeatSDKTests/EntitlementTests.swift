@@ -267,6 +267,11 @@ final class EntitlementTests: LicenseSeatTestCase {
     /// must match its rule exactly: exclusive, core versions, lenient
     /// parsing, fail-open on the unreadable.
     func testCoversVersionMatchesTheServerRule() {
+        let range = Entitlement(key: "updates", belowVersion: "4", minimumVersion: "3.2")
+        XCTAssertFalse(range.covers(version: "3.1.99"))
+        XCTAssertTrue(range.covers(version: "3.2.0"))
+        XCTAssertTrue(range.covers(version: "3.10"))
+        XCTAssertFalse(range.covers(version: "4.0"))
         let bounded = Entitlement(key: "updates", belowVersion: "3.0.0")
         XCTAssertTrue(bounded.covers(version: "2.3"), "lenient: 2.3 counts as 2.3.0")
         XCTAssertTrue(bounded.covers(version: "2.9.9-beta.1"), "a prerelease below the ceiling is covered")

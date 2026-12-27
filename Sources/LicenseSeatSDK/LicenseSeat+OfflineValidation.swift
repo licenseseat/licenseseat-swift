@@ -288,7 +288,12 @@ extension LicenseSeat {
             message: code.map { "Offline validation: \($0)" },
             warnings: nil,
             license: licenseResponse,
-            activation: nil
+            activation: nil,
+            verifiedOfflineDeadline: token.map {
+                verifiedOfflineDeadline(
+                    issuedAt: $0.token.iat, expiresAt: $0.token.exp, licenseExpiresAt: $0.token.licenseExpiresAt
+                )
+            }
         )
     }
 }

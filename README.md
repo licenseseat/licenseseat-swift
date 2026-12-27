@@ -85,7 +85,7 @@ Add LicenseSeat to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/licenseseat/licenseseat-swift.git", from: "0.6.0")
+    .package(url: "https://github.com/licenseseat/licenseseat-swift.git", from: "0.7.0")
 ]
 ```
 
@@ -125,10 +125,10 @@ LicenseSeatStore.shared.configure(
 )
 ```
 
-Offline authority is enabled by default: after the SDK downloads a signed grant, that grant keeps
-the app licensed while the backend is unreachable, until the grant's own signed expiry. Set
-`maxOfflineDays` for a shorter host-side cap, or `offlineFallbackEnabled = false` to require an
-online decision for every validation.
+Offline authorization is enabled by default. A valid cached grant can cover
+a network outage while its time limits and the license terms allow. Use
+`maxOfflineDays` for an additional age cap or `offlineFallbackEnabled = false`
+to require online validation.
 
 ### 2. Activate a License
 
@@ -166,8 +166,8 @@ types, so existing `catch let error as APIError` ladders keep working.
 switch LicenseSeatStore.shared.status {
 case .active(let details):
     print("Licensed! Device: \(details.device)")
-case .offlineValid(let details):
-    print("Valid offline until next sync")
+case .offlineValid:
+    print("Valid offline now")
 case .inactive(let message):
     print("No license activated: \(message)")
 case .invalid(let message):
@@ -184,6 +184,12 @@ case .offlineInvalid(let message):
 ```swift
 try await LicenseSeatStore.shared.deactivate()
 ```
+
+If the seat was already released, HTTP 404 with `activation_not_found` completes
+deactivation. Older servers may use the generic code `not_found`. The SDK accepts
+that code only with the exact message “Activation not found.” An unrelated 404
+or a response with conflicting errors leaves the local activation intact.
+A delayed response cannot remove a newer activation.
 
 ---
 
@@ -430,6 +436,7 @@ licenseSeat.lastHealthResponse; licenseSeat.lastHealthError
 | `maxOfflineDays`            | `Int`                 | `0`                                | Additional host-side signed-grant age cap; `0` adds no cap (the grant's own expiry governs), enabled values are `1...36,600` |
 | `maxClockSkewMs`            | `TimeInterval`        | `300000` (5 min)                   | Clock tamper tolerance                   |
 | `telemetryEnabled`          | `Bool`                | `true`                             | Send device telemetry with supported licensing POST requests |
+| `softwareVersion`           | `String?`             | `nil`                              | Explicit version for plan checks, independent of telemetry |
 | `appVersion`                | `String?`             | `nil`                              | Telemetry app version; `nil` reads `CFBundleShortVersionString` |
 | `appBuild`                  | `String?`             | `nil`                              | Telemetry app build; `nil` reads `CFBundleVersion`       |
 | `debug`                     | `Bool`                | `false`                            | Enable debug logging                     |
@@ -528,8 +535,8 @@ LicenseSeatStore.shared.configure(
 
 Offline authority is enabled by default, matching the Rust SDK. `maxOfflineDays`
 is an *additional* host-side age cap measured from the signed `iat` claim: the
-default `0` applies no extra cap, so the grant's own `exp`, the license expiry
-claim, and the clock-rollback watermark govern how long a cached grant lasts.
+default `0` applies no extra cap, so the grant's signed window, the license
+expiry and the clock-rollback watermark govern how long a cached grant lasts.
 Set it to an explicit value in `1...36,600` to expire grants sooner than the
 server does.
 
@@ -559,15 +566,60 @@ not activated, …) invalidates the cached license instead of falling back.
 `verifyCachedOffline()` and launch-time verification use the same order: the
 cached machine file, bound to the cached activation's license key,
 fingerprint, and activation id, then (when enabled) the cached legacy token.
-`offlineAssets:ready` (with `artifact: "machine_file"` or `"offline_token"`)
-and `offlineAssets:fetchError` report the outcome of a refresh.
+
+Activation schedules the first grant in the background. Listen for
+`offlineAssets:ready` or `offlineAssets:fetchError` before activation if you
+need refresh notifications. The ready payload names the artifact as
+`machine_file` or `offline_token`. Awaiting `syncOfflineAssets()` returns no
+result. A failed refresh can leave an older grant in place.
+
+For a specific machine-file lifetime, use the same local activation and
+await checkout. An explicit checkout emits `machineFile:ready` on success
+and takes precedence over an earlier queued refresh. A verified file can
+be returned without being cached when the requested license or device does
+not match a local activation.
+
+```swift
+import LicenseSeat
+
+@MainActor
+func prepareOfflineAccess(using sdk: LicenseSeat) async throws -> Bool {
+    guard let license = sdk.currentLicense() else { return false }
+    try await sdk.checkoutMachineFile(
+        licenseKey: license.licenseKey,
+        options: MachineFileCheckoutOptions(ttlDays: 5, gracePeriodDays: 2)
+    )
+    let result = await sdk.verifyCachedOffline()
+    return result.valid
+}
+```
+
+**Check restart separately.** A ready event describes the current refresh.
+On a storage error, handle the failed checkout or refresh and check the
+cached grant again. To test a disconnected launch, quit, disconnect, then
+reopen with the same app, storage prefix and device identity. Once storage
+is accessible, call `await sdk.verifyCachedOffline()` and check `result.valid`.
+On failure, inspect `result.code`. A successful result exposes
+`result.license.activeEntitlements`. The license expiry can be absent while
+the offline grant still has a deadline. While connected, this method can
+fetch a signing key, which can hide a missing key after restart.
+
+The server can shorten the requested lifetime. Signed grace can extend the
+machine-file window only. License expiry and the local age cap still apply.
+A perpetual license also needs a fresh grant once its signed offline window
+ends. Machine files and legacy tokens carry entitlement keys and expiries.
+Version bounds are evaluated by the server when the client supplies
+`softwareVersion`.
 
 ### Offline Token Structure
 
-The SDK fetches and caches offline tokens for cryptographic verification. The token structure includes:
+The legacy `OfflineTokenResponse` contains a token, signature and canonical
+payload. Its nested types expose fields including these:
 
 ```swift
-// Offline token payload fields
+import LicenseSeat
+
+// Selected OfflineTokenResponse.TokenPayload fields
 struct TokenPayload {
     let schemaVersion: Int      // Token schema version
     let licenseKey: String      // Associated license key
@@ -581,22 +633,22 @@ struct TokenPayload {
     let nbf: Int                // Not before (Unix timestamp)
     let licenseExpiresAt: Int?  // License expiration (if applicable)
     let kid: String             // Signing key ID
-    let entitlements: [...]     // Active entitlements
-    let metadata: [...]?        // Custom metadata
+    let entitlements: [OfflineTokenResponse.TokenEntitlement]
+    let metadata: [String: AnyCodable]?
 }
 
 // Signature block for Ed25519 verification
 struct Signature {
     let algorithm: String       // "Ed25519"
     let keyId: String           // Key ID for lookup
-    let value: String           // Base64URL-encoded signature
+    let value: String           // Rails returns canonical padded Base64
 }
 ```
 
 The SDK verifies offline tokens by:
 1. Requiring the Ed25519 algorithm and matching signature/token key IDs
 2. Reconstructing the token and requiring it to match the signed canonical payload
-3. Verifying the Ed25519 signature with `/signing_keys/{keyId}`
+3. Verifying the Ed25519 signature with the matching signing key
 4. Binding the signed license, product, and fingerprint to the protected cached activation
 5. Checking schema, `iat`, `exp`, `nbf`, underlying license expiry, and the optional `maxOfflineDays` cap against signed `iat`
 6. Detecting local clock rollback with `maxClockSkewMs` tolerance
@@ -615,7 +667,17 @@ and trailing data. SDK-owned sessions cancel response streams once they exceed
 caller-owned `URLSession` retain responsibility for incremental transfer limits
 and pre-redirect policy; final response acceptance is still size- and URL-bound.
 
-On Apple platforms the activation, offline token, signing keys, rollback timestamp, and default app-scoped installation identifier are stored in Keychain with `AfterFirstUnlockThisDeviceOnly`. Existing 0.4.x UserDefaults/Application Support data is migrated on first access and removed only after the protected write succeeds. Resetting a license removes grant state but intentionally retains the installation identifier so a future activation uses the same seat identity.
+If the Keychain is locked, keep the installation ID and any cached activation.
+A `.pending` status and `stateSnapshot().licenseStorageUnavailable` can indicate
+a temporarily unreadable activation or denial record. Wait for storage to
+unlock, then restore again. A failed legacy Keychain read blocks migration from
+older plaintext data and cannot authorize a replacement activation.
+
+On Apple platforms the activation, machine file, offline token, signing keys, rollback timestamp, and default app-scoped installation identifier are stored in Keychain with `AfterFirstUnlockThisDeviceOnly`. Existing 0.4.x UserDefaults/Application Support data is migrated on first access and removed only after the protected write succeeds. Resetting a license removes grant state but intentionally retains the installation identifier so a future activation uses the same seat identity.
+
+Linux tests use Foundation UserDefaults. That store needs a writable,
+stable user profile and lacks Apple Keychain protection. The SDK flushes
+updates before reporting a cached grant or new installation ID.
 
 ---
 
@@ -960,12 +1022,36 @@ The following data is required for the licensing service and is not disabled by 
 
 License keys and installation identifiers are sent together and are therefore treated as linked data. LicenseSeat does not use this data for cross-company advertising tracking.
 
+### Refresh after restart
+
+A successful online validation of the cached activation also checks the age of
+the signed grant. When it reaches one day, a third of its effective lifetime,
+or the configured refresh interval, whichever comes first, the SDK schedules a
+background refresh. A zero refresh interval disables this additional check.
+A failed attempt is throttled. Neither cached dates nor a retry grant access.
+
+Read updated license metadata from `result.license.metadata` after a successful
+online validation. The matching cached license exposes the same snapshot at
+`currentLicense()?.metadata`. Stored values do not update until another
+validation. Offline metadata reflects the signed grant.
+
+### Optional software version
+
+Set `config.softwareVersion` to a release version before configuring the client
+on every launch. The SDK only sends this top-level `software_version` field
+when you set it. It applies to activation, validation, heartbeats, machine-file
+checkout and offline-token requests, including when telemetry is disabled. Supply 1–64
+visible ASCII characters. A plan may specify an inclusive `minimumVersion`
+and an exclusive `belowVersion` on its `updates` entitlement. A validation
+can return HTTP 200 with `valid == false` and `code == "version_not_entitled"`.
+Check `valid` before using the response.
+
 ### Optional Telemetry (Enabled by Default)
 
 | Field | Example | Purpose |
 |-------|---------|---------|
 | `sdk_name` | `swift` | Identifies the SDK platform |
-| `sdk_version` | `0.6.0` | SDK adoption tracking |
+| `sdk_version` | `0.7.0` | SDK adoption tracking |
 | `os_name` | `macOS` | Platform distribution |
 | `os_version` | `15.2.0` | OS breakdown |
 | `platform` | `native` | Runtime platform |
@@ -1083,17 +1169,17 @@ That's it! Swift Package Manager uses git tags for versioning. Once a tag is pus
 
 ```swift
 // Users can now specify the new version
-.package(url: "https://github.com/licenseseat/licenseseat-swift.git", from: "0.6.0")
+.package(url: "https://github.com/licenseseat/licenseseat-swift.git", from: "0.7.0")
 ```
 
 ### Version Requirements for Users
 
 | Requirement      | Example                         | Description                          |
 | ---------------- | ------------------------------- | ------------------------------------ |
-| `from:`          | `from: "0.6.0"`                 | Any version >= 0.6.0 (recommended)   |
-| `exact:`         | `exact: "0.6.0"`                | Exactly version 0.6.0                |
-| `upToNextMajor:` | `.upToNextMajor(from: "0.6.0")` | 0.x.x versions only                  |
-| `upToNextMinor:` | `.upToNextMinor(from: "0.6.0")` | 0.6.x versions only                  |
+| `from:`          | `from: "0.7.0"`                 | 0.7.0 up to 1.0.0 (exclusive)        |
+| `exact:`         | `exact: "0.7.0"`                | Exactly version 0.7.0                |
+| `upToNextMajor:` | `.upToNextMajor(from: "0.7.0")` | 0.7.0 up to 1.0.0 (exclusive)        |
+| `upToNextMinor:` | `.upToNextMinor(from: "0.7.0")` | 0.7.x versions only                  |
 | `branch:`        | `branch: "master"`              | Latest from branch (for development) |
 
 ### CI/CD

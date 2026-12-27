@@ -89,7 +89,7 @@ final class OfflineValidationTests: LicenseSeatTestCase {
     ) throws -> OfflineTokenResponse {
         let now = Int(Date().timeIntervalSince1970)
         let tokenExp = exp ?? (now + 86400 * 30) // 30 days from now
-        let tokenNbf = nbf ?? min(now, tokenExp)
+        let tokenNbf = nbf ?? min(now, tokenExp - 1)
         let issuedAt = iat ?? min(now, tokenNbf)
 
         let tokenPayload = OfflineTokenResponse.TokenPayload(
@@ -330,13 +330,23 @@ final class OfflineValidationTests: LicenseSeatTestCase {
         XCTAssertEqual(result.code, "token_expired")
     }
 
+    func testEmptyTokenWindowCannotGrantWithinClockSkew() async throws {
+        let now = 1_700_000_000
+        let token = try makeOfflineToken(
+            iat: now - 60, exp: now, nbf: now, privateKey: Curve25519.Signing.PrivateKey()
+        )
+        XCTAssertThrowsError(try sdk.validateOfflineTimeClaims(
+            token.token, nowUnix: now - 1, clockSkewSeconds: 300
+        ))
+    }
+
     func testTokenIsExpiredAtTheExactExpirationSecond() async throws {
         let privateKey = Curve25519.Signing.PrivateKey()
         let now = 1_700_000_000
         let offlineToken = try makeOfflineToken(
-            iat: now,
+            iat: now - 60,
             exp: now,
-            nbf: now,
+            nbf: now - 60,
             privateKey: privateKey
         )
 
