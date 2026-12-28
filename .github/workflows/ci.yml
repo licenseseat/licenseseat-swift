@@ -87,15 +87,29 @@ jobs:
         run: Scripts/check-coverage.sh 85
 
   test-linux:
-    name: Test on Linux (Swift 6.2.4 strict concurrency)
-    runs-on: ubuntu-latest
+    name: ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            machine: x86_64
+            label: Test on Linux (Swift 6.2.4 strict concurrency)
+          - runner: ubuntu-24.04-arm
+            machine: aarch64
+            label: Test on Linux arm64 (Swift 6.2.4 strict concurrency)
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     container: swift:6.2.4-jammy@sha256:1c1f422aee767a7f33b88bc3aee99cad5de4af8723fbee8a3ab6951a6879f929
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
-      - name: Swift version
-        run: swift --version
+      - name: Verify native Linux architecture and Swift version
+        env:
+          EXPECTED_MACHINE: ${{ matrix.machine }}
+        run: |
+          test "$(uname -m)" = "$EXPECTED_MACHINE"
+          swift --version
 
       # The repository lockfile stays on SwiftASN1 1.4.x so the Swift 6.0
       # (Xcode 16.2) lane can load it. Exercise the current exact dependency
