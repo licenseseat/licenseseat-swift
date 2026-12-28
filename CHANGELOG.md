@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-28
+
+### Fixed
+
+- A network change queued before reconfiguration could restart work on the old instance. Apple network callbacks now use the same shutdown check as HTTP callbacks. Replacing an instance clears its next validation deadline and prevents queued validation, heartbeat and connectivity work from starting after shutdown.
+
 ## [0.7.1] - 2026-12-27
 
 ### Fixed
@@ -277,7 +283,8 @@ with (and in places beyond) the Rust SDK.
 - Refresh README and DocC documentation against the actual 0.4.2 API and security behavior
 - Correct the initial changelog entry to the release tag that actually exists (`v0.1.0`)
 
-[Unreleased]: https://github.com/licenseseat/licenseseat-swift/compare/v0.7.1...master
+[Unreleased]: https://github.com/licenseseat/licenseseat-swift/compare/v0.7.2...master
+[0.7.2]: https://github.com/licenseseat/licenseseat-swift/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/licenseseat/licenseseat-swift/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/licenseseat/licenseseat-swift/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/licenseseat/licenseseat-swift/compare/v0.5.2...v0.6.0

@@ -85,7 +85,7 @@ Add LicenseSeat to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/licenseseat/licenseseat-swift.git", from: "0.7.1")
+    .package(url: "https://github.com/licenseseat/licenseseat-swift.git", from: "0.7.2")
 ]
 ```
 
@@ -1077,7 +1077,7 @@ Check `valid` before using the response.
 | Field | Example | Purpose |
 |-------|---------|---------|
 | `sdk_name` | `swift` | Identifies the SDK platform |
-| `sdk_version` | `0.7.1` | SDK adoption tracking |
+| `sdk_version` | `0.7.2` | SDK adoption tracking |
 | `os_name` | `macOS` | Platform distribution |
 | `os_version` | `15.2.0` | OS breakdown |
 | `platform` | `native` | Runtime platform |
@@ -1193,17 +1193,17 @@ That's it! Swift Package Manager uses git tags for versioning. Once a tag is pus
 
 ```swift
 // Users can now specify the new version
-.package(url: "https://github.com/licenseseat/licenseseat-swift.git", from: "0.7.1")
+.package(url: "https://github.com/licenseseat/licenseseat-swift.git", from: "0.7.2")
 ```
 
 ### Version Requirements for Users
 
 | Requirement      | Example                         | Description                          |
 | ---------------- | ------------------------------- | ------------------------------------ |
-| `from:`          | `from: "0.7.1"`                 | 0.7.1 up to 1.0.0 (exclusive)        |
-| `exact:`         | `exact: "0.7.1"`                | Exactly version 0.7.1                |
-| `upToNextMajor:` | `.upToNextMajor(from: "0.7.1")` | 0.7.1 up to 1.0.0 (exclusive)        |
-| `upToNextMinor:` | `.upToNextMinor(from: "0.7.1")` | 0.7.1 up to 0.8.0 (exclusive)                  |
+| `from:`          | `from: "0.7.2"`                 | 0.7.2 up to 1.0.0 (exclusive)        |
+| `exact:`         | `exact: "0.7.2"`                | Exactly version 0.7.2                |
+| `upToNextMajor:` | `.upToNextMajor(from: "0.7.2")` | 0.7.2 up to 1.0.0 (exclusive)        |
+| `upToNextMinor:` | `.upToNextMinor(from: "0.7.2")` | 0.7.2 up to 0.8.0 (exclusive)                  |
 | `branch:`        | `branch: "master"`              | Latest from branch (for development) |
 
 ### CI/CD

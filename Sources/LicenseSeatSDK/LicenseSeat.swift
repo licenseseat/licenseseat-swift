@@ -232,9 +232,7 @@ public final class LicenseSeat {
 
         // Set up API client event forwarding
         apiClient.onNetworkStatusChange = { [weak self] isOnline in
-            Task { @MainActor in
-                self?.handleNetworkStatusChange(isOnline: isOnline)
-            }
+            self?.queueNetworkStatusChange(isOnline: isOnline)
         }
 
         initializationTask = Task { @MainActor [weak self] in
@@ -317,11 +315,13 @@ public final class LicenseSeat {
     private func startBackgroundValidation(for cachedLicense: License) {
         backgroundValidationTask?.cancel()
         backgroundValidationTask = Task { @MainActor [weak self] in
+            guard !Task.isCancelled else { return }
             let operation = Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, !self.isShutDown else { return }
                 do {
                     _ = try await self.validate(licenseKey: cachedLicense.licenseKey)
                 } catch {
+                    guard !self.isShutDown else { return }
                     self.log("Background validation failed:", LogRedaction.describe(error))
 
                     if let apiError = error as? APIError,
@@ -395,6 +395,8 @@ public final class LicenseSeat {
     /// deleting the protected activation that its replacement should adopt.
     internal func shutdown() {
         isShutDown = true
+        currentAutoLicenseKey = nil
+        nextAutoValidationAt = nil
         currentActivationRequestID = nil
         currentValidationRequestID = nil
         currentHeartbeatRequestID = nil
