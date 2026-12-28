@@ -8,6 +8,9 @@
 //
 
 import XCTest
+#if canImport(Network)
+import Network
+#endif
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
@@ -64,6 +67,7 @@ final class OfflineArtifactPreferenceTests: LicenseSeatTestCase {
 
     private var sdk: LicenseSeat!
     private var storagePrefix = ""
+    private var restoreHost: String?
     private let tokenSigningKey = Curve25519.Signing.PrivateKey()
     private lazy var pairClock = ManualClockSource(wall: Double(pairNow))
 
@@ -102,6 +106,10 @@ final class OfflineArtifactPreferenceTests: LicenseSeatTestCase {
     }
 
     override func tearDown() {
+        MainActor.assumeIsolated {
+            sdk?.shutdown()
+            sdk = nil
+        }
         MockURLProtocol.reset()
         URLProtocol.unregisterClass(MockURLProtocol.self)
         super.tearDown()
@@ -823,14 +831,35 @@ extension OfflineArtifactPreferenceTests {
         )))
     }
 
+    // The URL protocol's handler is global. A late request from another
+    // session must still fail offline, without being attributed to this launch.
+    private func recordOfflineRestoreRequests() -> PathRecorder {
+        let host = "restore-\(UUID().uuidString.lowercased()).invalid"
+        restoreHost = host
+        let paths = PathRecorder()
+        MockURLProtocol.requestHandler = { request in
+            if request.url?.host == host {
+                paths.append(request.url?.path ?? "")
+            }
+            throw URLError(.notConnectedToInternet)
+        }
+        return paths
+    }
+
     private func reloadPair(
         writeFailures: Set<String> = [],
         configure: (inout LicenseSeatConfig) -> Void = { _ in }
     ) async {
         var config = makeConfig()
         configure(&config)
+        if let restoreHost { config.apiBaseUrl = "https://\(restoreHost)" }
         sdk.shutdown()
         sdk = LicenseSeat(config: config, urlSession: Self.makeMockedSession())
+        #if canImport(Network)
+        // Install an unstarted monitor before initialization on the main actor.
+        // The test drives reconnects explicitly, independent of the host's network.
+        if restoreHost != nil { sdk.networkMonitor = NWPathMonitor() }
+        #endif
         sdk.authorizationClock = pairClock.makeClock()
         sdk.cache.simulatedWriteFailures = writeFailures
         await sdk.waitForInitialization()
@@ -847,11 +876,7 @@ extension OfflineArtifactPreferenceTests {
         XCTAssertFalse(inspection.valid)
         XCTAssertEqual(inspection.code, "token_expired")
         XCTAssertNil(inspection.payload)
-        let paths = PathRecorder()
-        MockURLProtocol.requestHandler = { request in
-            paths.append(request.url?.path ?? "")
-            throw URLError(.notConnectedToInternet)
-        }
+        let paths = recordOfflineRestoreRequests()
         for _ in 0..<2 {
             await reloadPair()
             guard case .offlineValid = sdk.getStatus() else {
@@ -861,7 +886,7 @@ extension OfflineArtifactPreferenceTests {
             XCTAssertNotNil(sdk.cache.getOfflineToken())
             XCTAssertEqual(sdk.currentLicense()?.validation?.license.planKey, "legacy-plan")
         }
-        XCTAssertTrue(paths.paths.allSatisfy { $0.hasSuffix("/health") })
+        XCTAssertEqual(paths.paths.filter { !$0.hasSuffix("/health") }, [])
     }
 
     func testDualCacheNewerTokenReplacesBroaderGrantAndKeepsItsOwnDeadline() async throws {
@@ -1006,16 +1031,33 @@ extension OfflineArtifactPreferenceTests {
         }
     }
 
+    func testOfflineRecorderSeparatesPreviousSessionFromLiveReconnect() async throws {
+        try await seedPair(file: "valid", tokenIssuedAt: pairNow - 60)
+        let paths = recordOfflineRestoreRequests()
+
+        // A request from the old session may arrive after the next mock is installed.
+        await sdk.syncOfflineAssets()
+        XCTAssertTrue(paths.paths.isEmpty, "A request from the previous session reached the restore recorder")
+
+        await reloadPair()
+        sdk.handleNetworkStatusChange(isOnline: false)
+        sdk.handleNetworkStatusChange(isOnline: true)
+        let reconnect = try XCTUnwrap(sdk.offlineSyncTask)
+        await reconnect.value
+        XCTAssertTrue(paths.paths.contains { $0.hasSuffix("/machine-file") })
+    }
+
     func testDualCacheNoSigningKeyDoesNotRepairOrDiscardAnExpiredFile() async throws {
         try await seedPair(file: "expired", tokenIssuedAt: pairNow - 60)
         sdk.cache.deleteProtectedData(forKey: LicenseCache.Key.publicKeys)
         XCTAssertTrue(sdk.cache.setPublicKey(Self.fixture.keyId, Self.fixture.publicKey))
-        let paths = try installServer { _ in throw URLError(.notConnectedToInternet) }
+        let paths = recordOfflineRestoreRequests()
         await reloadPair()
         let result = await sdk.verifyCachedOffline()
         XCTAssertFalse(result.valid)
         XCTAssertEqual(result.code, "token_expired")
-        XCTAssertTrue(paths.paths.allSatisfy { $0.hasSuffix("/health") })
+        XCTAssertNil(sdk.cache.getPublicKey(Self.tokenKeyId))
+        XCTAssertEqual(paths.paths.filter { !$0.hasSuffix("/health") }, [])
         assertPairRetained()
     }
 
