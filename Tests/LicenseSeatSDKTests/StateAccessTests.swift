@@ -63,6 +63,76 @@ final class StateAccessTests: LicenseSeatTestCase {
         super.tearDown()
     }
 
+    func testReplacedInstanceCannotRestartBackgroundWork() async {
+        let retired = LicenseSeat(
+            config: LicenseSeatConfig(
+                storagePrefix: "retired_\(UUID().uuidString)_",
+                autoValidateInterval: 60,
+                heartbeatInterval: 60,
+                offlineTokenRefreshInterval: 60,
+                maxOfflineDays: 7
+            ),
+            urlSession: Self.makeMockedSession()
+        )
+        await retired.waitForInitialization()
+        defer { retired.shutdown() }
+        retired.startAutoValidation(licenseKey: Self.licenseKey)
+        retired.startHeartbeat()
+        retired.scheduleOfflineRefresh()
+        XCTAssertTrue(retired.isAutoValidating)
+        XCTAssertNotNil(retired.nextAutoValidationAt)
+        XCTAssertNotNil(retired.heartbeatTask)
+        XCTAssertNotNil(retired.offlineRefreshTimer)
+
+        retired.shutdown()
+        XCTAssertNil(retired.currentAutoLicenseKey)
+        XCTAssertNil(retired.nextAutoValidationAt)
+        retired.setupNetworkMonitoring()
+        retired.startConnectivityPolling()
+        retired.startAutoValidation(licenseKey: Self.licenseKey)
+        retired.startHeartbeat()
+        retired.scheduleOfflineRefresh()
+        XCTAssertNil(retired.currentAutoLicenseKey)
+        XCTAssertNil(retired.nextAutoValidationAt)
+        XCTAssertFalse(retired.isAutoValidating)
+        XCTAssertNil(retired.heartbeatTask)
+        XCTAssertNil(retired.connectivityTimer)
+        XCTAssertNil(retired.offlineRefreshTimer)
+        #if canImport(Network)
+        XCTAssertNil(retired.networkMonitor)
+        #endif
+    }
+
+    func testNetworkChangesQueuedBeforeShutdownAreIgnoredInBothDirections() async {
+        for initial in [true, false] {
+            let retired = makeSDK()
+            // Control connectivity here instead of observing the machine's network.
+            retired.initializationTask?.cancel()
+            retired.isOnline = initial
+            let delivery = retired.queueNetworkStatusChange(isOnline: !initial)
+            // We still hold the main actor, so this always precedes delivery.
+            retired.shutdown()
+            await delivery.value
+            XCTAssertEqual(retired.isOnline, initial)
+            XCTAssertNil(retired.connectivityTimer)
+            XCTAssertNil(retired.validationTask)
+            XCTAssertNil(retired.heartbeatTask)
+            XCTAssertNil(retired.offlineSyncTask)
+        }
+    }
+
+    func testQueuedNetworkChangesStillReachTheCurrentInstance() async {
+        let active = makeSDK()
+        active.initializationTask?.cancel()
+        defer { active.shutdown() }
+        await active.queueNetworkStatusChange(isOnline: false).value
+        XCTAssertFalse(active.isOnline)
+        XCTAssertNotNil(active.connectivityTimer)
+        await active.queueNetworkStatusChange(isOnline: true).value
+        XCTAssertTrue(active.isOnline)
+        XCTAssertNil(active.connectivityTimer)
+    }
+
     // MARK: - Fixtures
 
     private static func licenseJSON(

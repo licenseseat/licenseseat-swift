@@ -13,21 +13,10 @@ import Network
 extension LicenseSeat {
     internal func setupNetworkMonitoring() {
         #if canImport(Network)
-        guard networkMonitor == nil else { return }
+        guard !isShutDown, networkMonitor == nil else { return }
         networkMonitor = NWPathMonitor()
         networkMonitor?.pathUpdateHandler = { [weak self] path in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-
-                let wasOnline = self.isOnline
-                self.isOnline = path.status == .satisfied
-
-                if !wasOnline && self.isOnline {
-                    self.handleNetworkReconnection()
-                } else if wasOnline && !self.isOnline {
-                    self.handleNetworkDisconnection()
-                }
-            }
+            self?.queueNetworkStatusChange(isOnline: path.status == .satisfied)
         }
         networkMonitor?.start(queue: networkQueue)
         #else
@@ -37,6 +26,15 @@ extension LicenseSeat {
         // client is presumed online wastes requests and keeps command-line
         // processes (including Linux XCTest) alive after their work is done.
         #endif
+    }
+
+    // A monitor or HTTP callback can already be in flight when the instance
+    // is replaced. Check its lifetime on the main actor when the task runs.
+    @discardableResult
+    nonisolated func queueNetworkStatusChange(isOnline: Bool) -> Task<Void, Never> {
+        Task { @MainActor [weak self] in
+            self?.handleNetworkStatusChange(isOnline: isOnline)
+        }
     }
 
     internal func handleNetworkStatusChange(isOnline: Bool) {

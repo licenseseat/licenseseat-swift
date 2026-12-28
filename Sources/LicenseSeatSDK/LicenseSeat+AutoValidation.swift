@@ -33,6 +33,7 @@ extension LicenseSeat {
     /// negative, non-finite, or larger than the scheduler bound.
     /// - Parameter licenseKey: License key to validate periodically.
     public func startAutoValidation(licenseKey: String) {
+        guard !isShutDown else { return }
         // Cancel any existing timer/task
         stopAutoValidation()
 
@@ -52,7 +53,7 @@ extension LicenseSeat {
 
         // A Task is run-loop independent and inherits this type's MainActor.
         validationTask = Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, !self.isShutDown, !Task.isCancelled else { return }
             // Emit first cycle information immediately so the UI can show when the next run will be.
             self.eventBus.emit(.autoValidationCycle, [
                 "nextRunAt": firstRunAt
@@ -99,6 +100,7 @@ extension LicenseSeat {
     /// scheduled when `heartbeatInterval` is zero, negative, non-finite, or
     /// larger than the scheduler bound.
     public func startHeartbeat() {
+        guard !isShutDown else { return }
         stopHeartbeat()
 
         let interval = config.heartbeatInterval
@@ -117,7 +119,7 @@ extension LicenseSeat {
                 }
 
                 let operation = Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, !self.isShutDown else { return }
                     do {
                         try await self.heartbeat()
                     } catch {
@@ -139,9 +141,11 @@ extension LicenseSeat {
 
     /// Perform auto-validation
     private func performAutoValidation(licenseKey: String) async {
+        guard !isShutDown else { return }
         do {
             _ = try await validate(licenseKey: licenseKey)
         } catch {
+            guard !isShutDown else { return }
             log("Auto-validation failed:", LogRedaction.describe(error))
             eventBus.emit(.validationAutoFailed, [
                 "licenseKey": licenseKey,
@@ -164,7 +168,7 @@ extension LicenseSeat {
 
     /// Start connectivity polling (fallback when Network framework unavailable)
     func startConnectivityPolling() {
-        guard connectivityTimer == nil else { return }
+        guard !isShutDown, connectivityTimer == nil else { return }
 
         let interval = config.networkRecheckInterval
         guard interval.isFinite,
@@ -192,6 +196,7 @@ extension LicenseSeat {
 
     /// Check connectivity by hitting health endpoint
     private func checkConnectivity() async {
+        guard !isShutDown else { return }
         do {
             // GET /health
             let _: HealthResponse = try await apiClient.get(path: "/health")
